@@ -47,7 +47,7 @@ export function loadUsageData(ctx: AppContext, nowMs: number, ranges: readonly R
       limit: demoQuotaLimit,
     };
   }
-  const resolved = resolveLiveStreams(ctx.db, ctx.env());
+  const resolved = resolveLiveStreams(ctx);
   const streams = resolved.map((r) => r.state);
   const usableSources = new Set<RowSource>(streams.filter(isUsable).map((s) => s.source));
   const usableProviders = PROVIDERS.filter((p) => streams.some((s) => s.provider === p && isUsable(s)));

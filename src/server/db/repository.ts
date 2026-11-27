@@ -245,44 +245,94 @@ export function applySettingsPatch(db: DB, patch: ValidatedSettingsPatch, nowUtc
   }).immediate();
 }
 
+/** 로컬 병합용: ID 로 기존 행과 event_version 을 읽는다 */
+export function selectRowsByIds(db: DB, ids: readonly string[]): Map<string, NormalizedRow & { eventVersion: string | null }> {
+  const out = new Map<string, NormalizedRow & { eventVersion: string | null }>();
+  const stmt = db.prepare('SELECT * FROM usage_buckets WHERE id = ?');
+  for (const id of ids) {
+    const r = stmt.get(id) as (UsageDbRow & { event_version: string | null }) | undefined;
+    if (!r) continue;
+    const s = fromDb(r);
+    const { dateKst: _dateKst, ...rest } = s;
+    void _dateKst;
+    out.set(id, { ...rest, eventVersion: r.event_version });
+  }
+  return out;
+}
+
+/** Codex 동일 세션 정상 replay: 해당 세션의 기존 로컬 행 전체 삭제 */
+export function deleteLocalSessionRows(db: DB, provider: Provider, stream: string, sessionKey: string): number {
+  return db
+    .prepare("DELETE FROM usage_buckets WHERE provider = ? AND source = 'local_cli' AND stream = ? AND session_key = ?")
+    .run(provider, stream, sessionKey).changes;
+}
+
+export function countRows(db: DB, provider: Provider, source: RowSource, stream: string): number {
+  return (
+    db
+      .prepare('SELECT COUNT(*) AS n FROM usage_buckets WHERE provider = ? AND source = ? AND stream = ?')
+      .get(provider, source, stream) as { n: number }
+  ).n;
+}
+
 // ---------------------------------------------------------------------------
-// sync_checkpoints (Phase 1 에서는 읽기만; Phase 2/3 수집기가 기록한다)
+// sync_checkpoints
 // ---------------------------------------------------------------------------
 
-export type CheckpointRow = {
+export type CheckpointKey = {
   provider: Provider;
   source: LiveSource;
   stream: string;
   scopeKey: string;
   itemKey: string;
+};
+
+export type FullCheckpoint = CheckpointKey & {
   status: 'ok' | 'partial' | 'error';
   errorCode: string | null;
   lastAttemptUtc: number;
   lastSuccessUtc: number | null;
   coverageStartUtc: number | null;
   coverageEndUtc: number | null;
+  fileIdentity: string | null;
+  offsetBytes: number | null;
+  fileSizeBytes: number | null;
+  mtimeNs: string | null;
+  prefixSha256: string | null;
+  parserVersion: number | null;
+  stateJson: string;
 };
 
-export function listCheckpoints(db: DB): CheckpointRow[] {
-  const rows = db
+type CheckpointDbRow = {
+  provider: Provider;
+  source: LiveSource;
+  stream: string;
+  scope_key: string;
+  item_key: string;
+  status: FullCheckpoint['status'];
+  error_code: string | null;
+  last_attempt_utc: number;
+  last_success_utc: number | null;
+  coverage_start_utc: number | null;
+  coverage_end_utc: number | null;
+  file_identity: string | null;
+  offset_bytes: number | null;
+  file_size_bytes: number | null;
+  mtime_ns: string | null;
+  prefix_sha256: string | null;
+  parser_version: number | null;
+  state_json: string;
+};
+
+export function getCheckpoint(db: DB, key: CheckpointKey): FullCheckpoint | null {
+  const r = db
     .prepare(
-      `SELECT provider, source, stream, scope_key, item_key, status, error_code, last_attempt_utc,
-              last_success_utc, coverage_start_utc, coverage_end_utc FROM sync_checkpoints`,
+      `SELECT * FROM sync_checkpoints
+        WHERE provider = ? AND source = ? AND stream = ? AND scope_key = ? AND item_key = ?`,
     )
-    .all() as {
-    provider: Provider;
-    source: LiveSource;
-    stream: string;
-    scope_key: string;
-    item_key: string;
-    status: CheckpointRow['status'];
-    error_code: string | null;
-    last_attempt_utc: number;
-    last_success_utc: number | null;
-    coverage_start_utc: number | null;
-    coverage_end_utc: number | null;
-  }[];
-  return rows.map((r) => ({
+    .get(key.provider, key.source, key.stream, key.scopeKey, key.itemKey) as CheckpointDbRow | undefined;
+  if (!r) return null;
+  return {
     provider: r.provider,
     source: r.source,
     stream: r.stream,
@@ -294,5 +344,45 @@ export function listCheckpoints(db: DB): CheckpointRow[] {
     lastSuccessUtc: r.last_success_utc,
     coverageStartUtc: r.coverage_start_utc,
     coverageEndUtc: r.coverage_end_utc,
-  }));
+    fileIdentity: r.file_identity,
+    offsetBytes: r.offset_bytes,
+    fileSizeBytes: r.file_size_bytes,
+    mtimeNs: r.mtime_ns,
+    prefixSha256: r.prefix_sha256,
+    parserVersion: r.parser_version,
+    stateJson: r.state_json,
+  };
+}
+
+export function upsertCheckpoint(db: DB, c: FullCheckpoint): void {
+  db.prepare(
+    `INSERT INTO sync_checkpoints (provider, source, stream, scope_key, item_key, status, error_code,
+       last_attempt_utc, last_success_utc, coverage_start_utc, coverage_end_utc, file_identity, offset_bytes,
+       file_size_bytes, mtime_ns, prefix_sha256, parser_version, state_json)
+     VALUES (@provider, @source, @stream, @scopeKey, @itemKey, @status, @errorCode, @lastAttemptUtc, @lastSuccessUtc,
+       @coverageStartUtc, @coverageEndUtc, @fileIdentity, @offsetBytes, @fileSizeBytes, @mtimeNs, @prefixSha256,
+       @parserVersion, @stateJson)
+     ON CONFLICT(provider, source, stream, scope_key, item_key) DO UPDATE SET
+       status = excluded.status, error_code = excluded.error_code, last_attempt_utc = excluded.last_attempt_utc,
+       last_success_utc = excluded.last_success_utc, coverage_start_utc = excluded.coverage_start_utc,
+       coverage_end_utc = excluded.coverage_end_utc, file_identity = excluded.file_identity,
+       offset_bytes = excluded.offset_bytes, file_size_bytes = excluded.file_size_bytes, mtime_ns = excluded.mtime_ns,
+       prefix_sha256 = excluded.prefix_sha256, parser_version = excluded.parser_version, state_json = excluded.state_json`,
+  ).run(c);
+}
+
+/** 스트림의 파일 체크포인트 중 부분 수집 상태로 남은 첫 항목의 오류 코드 (없으면 null) */
+export function firstPartialItemCode(
+  db: DB,
+  key: Omit<CheckpointKey, 'itemKey'>,
+  excludeItemKey: string,
+): string | null | undefined {
+  const r = db
+    .prepare(
+      `SELECT error_code FROM sync_checkpoints
+        WHERE provider = ? AND source = ? AND stream = ? AND scope_key = ? AND item_key <> ? AND status = 'partial'
+        LIMIT 1`,
+    )
+    .get(key.provider, key.source, key.stream, key.scopeKey, excludeItemKey) as { error_code: string | null } | undefined;
+  return r === undefined ? undefined : r.error_code;
 }

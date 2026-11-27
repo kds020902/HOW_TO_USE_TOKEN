@@ -12,8 +12,9 @@ import type {
 } from '@/domain/types';
 import { isLocalStreamImplemented } from '../adapters/local';
 import { isOfficialStreamImplemented } from '../adapters/official';
-import type { DB } from '../db/connection';
-import { listCheckpoints, type CheckpointRow } from '../db/repository';
+import { effectiveLocalRoot, isDirectorySync } from '../adapters/local/scanner';
+import type { AppContext } from '../context';
+import { getAppSettings, getCheckpoint, type FullCheckpoint } from '../db/repository';
 import { gcpDeveloperInputConfigured, localScopeKey, officialConfigured, officialScopeKey, type EnvConfig } from '../env';
 import { ERROR_MESSAGES, publicError } from '../errors';
 import { sha256Json } from '../hash';
@@ -82,33 +83,60 @@ export function streamItemKey(def: Pick<StreamDef, 'provider' | 'source' | 'stre
   return sha256Json([1, 'stream', def.provider, def.source, def.stream]);
 }
 
-function stateFromCheckpoint(cp: CheckpointRow | undefined): SourceState {
+/** 연결 검증(probe) 체크포인트의 item_key — 수집 상태·watermark 와 별도 */
+export function probeItemKey(def: Pick<StreamDef, 'provider' | 'source' | 'stream'>): string {
+  return sha256Json([1, 'probe', def.provider, def.source, def.stream]);
+}
+
+function knownCode(code: string | null): ErrorCode | null {
+  return code !== null && code in ERROR_MESSAGES ? (code as ErrorCode) : null;
+}
+
+function stateFromCheckpoint(cp: FullCheckpoint | null): SourceState {
   if (!cp) return 'not_synced';
-  if (cp.status === 'ok') return 'ready';
+  if (cp.status === 'ok') {
+    const rowCount = (() => {
+      try {
+        return (JSON.parse(cp.stateJson) as { rowCount?: unknown }).rowCount;
+      } catch {
+        return undefined;
+      }
+    })();
+    return rowCount === 0 ? 'empty' : 'ready';
+  }
   if (cp.status === 'partial') return 'partial';
   return cp.lastSuccessUtc !== null ? 'stale' : 'error';
 }
 
 export type ResolvedStream = { def: StreamDef; state: StreamState; status: SourceStatus };
 
-/** Live 모드의 스트림 상태 해석 */
-export function resolveLiveStreams(db: DB, env: EnvConfig): ResolvedStream[] {
+/**
+ * Live 모드의 스트림 상태 해석.
+ * - 공식: 구현된 어댑터 + 자격증명/alias 설정 시 활성 (Phase 1·2 에서는 구현 없음 → not_configured)
+ * - 로컬: 사용자 지정 root 가 있거나, 자동 감지 root 가 존재하거나, 과거 동기화 이력이 있으면 활성
+ *   (이력이 있으면 root 가 사라져도 기존 합계를 보존해 보여 준다)
+ */
+export function resolveLiveStreams(ctx: AppContext): ResolvedStream[] {
+  const env = ctx.env();
   const configured = officialConfigured(env);
-  const checkpoints = listCheckpoints(db);
+  const roots = getAppSettings(ctx.db).roots;
   return streamCatalog(env).map((def) => {
     const scopeKey = scopeKeyOf(def, env);
-    const enabled =
-      isImplemented(def) && scopeKey !== null && (def.source === 'local_cli' || configured[def.provider]);
-    const cp = enabled
-      ? checkpoints.find(
-          (c) =>
-            c.provider === def.provider &&
-            c.source === def.source &&
-            c.stream === def.stream &&
-            c.scopeKey === scopeKey &&
-            c.itemKey === streamItemKey(def),
-        )
-      : undefined;
+    const key = scopeKey
+      ? { provider: def.provider, source: def.source, stream: def.stream, scopeKey, itemKey: streamItemKey(def) }
+      : null;
+    const cp = key && isImplemented(def) ? getCheckpoint(ctx.db, key) : null;
+    let enabled = false;
+    if (isImplemented(def) && scopeKey !== null) {
+      if (def.source === 'official_api') enabled = configured[def.provider];
+      else {
+        const manual = roots[def.provider];
+        enabled =
+          manual !== null ||
+          cp !== null ||
+          isDirectorySync(effectiveLocalRoot(null, ctx.homeDir, def.provider, ctx.platform));
+      }
+    }
     const sourceState: SourceState = enabled ? stateFromCheckpoint(cp) : 'not_configured';
     const coverage =
       cp && cp.coverageStartUtc !== null && cp.coverageEndUtc !== null
@@ -130,23 +158,41 @@ export function resolveLiveStreams(db: DB, env: EnvConfig): ResolvedStream[] {
       completeUntilUtc: def.source === 'official_api' ? (coverage?.endUtc ?? null) : null,
       partial: cp?.status === 'partial',
     };
+    const code = enabled && cp && cp.status !== 'ok' ? knownCode(cp.errorCode) : null;
     const status: SourceStatus = {
       provider: def.provider,
       source: def.source,
       stream: def.stream,
       state: sourceState,
-      lastAttemptUtc: cp?.lastAttemptUtc ?? null,
-      lastSuccessUtc: cp?.lastSuccessUtc ?? null,
+      lastAttemptUtc: enabled ? (cp?.lastAttemptUtc ?? null) : null,
+      lastSuccessUtc: enabled ? (cp?.lastSuccessUtc ?? null) : null,
       coverage,
-      error:
-        cp && cp.status !== 'ok' && cp.errorCode
-          ? publicError(cp.errorCode in ERROR_MESSAGES ? (cp.errorCode as ErrorCode) : 'INTERNAL', {
-              provider: def.provider,
-              stream: def.stream,
-            })
-          : null,
+      error: code ? publicError(code, { provider: def.provider, stream: def.stream }) : null,
     };
     return { def, state, status };
+  });
+}
+
+/** 최신 연결 검증 결과 (수집 상태와 별도 요소) */
+export function resolveProbeStatuses(ctx: AppContext, resolved: ResolvedStream[]): SourceStatus[] {
+  const env = ctx.env();
+  return resolved.map(({ def, status }) => {
+    const scopeKey = scopeKeyOf(def, env);
+    const cp =
+      scopeKey && status.state !== 'not_configured'
+        ? getCheckpoint(ctx.db, { provider: def.provider, source: def.source, stream: def.stream, scopeKey, itemKey: probeItemKey(def) })
+        : null;
+    const code = cp && cp.status !== 'ok' ? knownCode(cp.errorCode) : null;
+    return {
+      provider: def.provider,
+      source: def.source,
+      stream: def.stream,
+      state: status.state === 'not_configured' ? 'not_configured' : !cp ? 'not_synced' : cp.status === 'ok' ? 'ready' : 'error',
+      lastAttemptUtc: cp?.lastAttemptUtc ?? null,
+      lastSuccessUtc: cp?.lastSuccessUtc ?? null,
+      coverage: null,
+      error: code ? publicError(code, { provider: def.provider, stream: def.stream }) : null,
+    };
   });
 }
 

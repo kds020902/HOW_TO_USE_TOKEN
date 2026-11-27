@@ -41,6 +41,12 @@ export default async function DashboardPage({ searchParams }: { searchParams: Se
         </p>
       )}
 
+      {!dto.filter.demo && dto.filter.source !== 'official_api' && (
+        <p className="text-xs text-slate-500">
+          로컬 CLI 집계는 마지막 수동 동기화 시점까지이며, CLI 보존 기간 밖의 미수집 사용량은 알 수 없습니다.
+        </p>
+      )}
+
       {noData && !dto.filter.demo ? (
         <EmptyState message="아직 연결된 사용량 데이터가 없습니다. 설정에서 데모 모드를 켜거나 소스를 연결하세요." />
       ) : null}

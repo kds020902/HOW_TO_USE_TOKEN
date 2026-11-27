@@ -69,7 +69,9 @@ export function LogRootsForm({ localRoots }: { localRoots: SettingsDto['localRoo
         })}
       </div>
       <p className="mt-2 text-xs text-slate-400">
-        로컬 파서는 Phase 2 에서 활성화됩니다. CLI 보존 기간 밖의 미수집 사용량은 알 수 없습니다.
+        수동 동기화 시 Claude Code(projects/**/*.jsonl), Codex CLI(sessions/YYYY/MM/DD/rollout-*.jsonl),
+        Gemini CLI(tmp/*/chats/session-*) 로그를 증분으로 읽습니다. 프롬프트·응답 본문은 저장하지 않으며, CLI 보존 기간 밖의
+        미수집 사용량은 알 수 없습니다.
       </p>
       <MutationMessage state={state} />
     </Panel>

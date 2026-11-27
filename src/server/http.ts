@@ -42,12 +42,12 @@ export async function handleGet(req: Request, fn: () => Promise<unknown> | unkno
 /** unsafe method 래퍼: loopback Host + Origin 일치 + JSON body 파싱 + 오류 매핑 */
 export async function handleMutation(
   req: Request,
-  fn: (body: Record<string, unknown>) => Promise<unknown> | unknown,
+  fn: (body: Record<string, unknown>, req: Request) => Promise<unknown> | unknown,
 ): Promise<Response> {
   try {
     assertSameOriginMutation(req);
     const body = await readJsonObject(req);
-    return jsonOk(await fn(body));
+    return jsonOk(await fn(body, req));
   } catch (e) {
     return jsonError(e);
   }
