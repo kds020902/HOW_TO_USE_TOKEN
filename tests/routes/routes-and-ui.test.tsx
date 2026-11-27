@@ -236,8 +236,15 @@ describe('API: settings PATCH 검증', () => {
     expect(body.data.officialConfigured).toEqual({ gemini: false, claude: false, gpt: true });
     expect(body.data.localRoots.claude.detected).toBe(false);
     expect(body.data.localRoots.claude.effective.startsWith(ctx.homeDir)).toBe(true);
-    // Phase 1: 키가 있어도 수집기가 없어 not_configured
-    expect(body.data.sourceStatuses.every((s) => s.state === 'not_configured')).toBe(true);
+    // Phase 3: 키 + alias 가 있는 OpenAI 공식 스트림만 활성(not_synced), alias 없는 Anthropic 은 미설정
+    const byStream = Object.fromEntries(body.data.sourceStatuses.map((s) => [s.stream, s.state]));
+    expect(byStream).toMatchObject({
+      openai_completions: 'not_synced',
+      openai_costs: 'not_synced',
+      anthropic_usage: 'not_configured',
+      anthropic_cost: 'not_configured',
+      google_vertex: 'not_configured',
+    });
     expect((await getSettingsRoute(get('/api/settings?x=1'))).status).toBe(400);
   });
 });

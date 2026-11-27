@@ -1,21 +1,24 @@
 import 'server-only';
 
 import type { NormalizedRow, OfficialStream, Provider, Range } from '@/domain/types';
+import { officialScopeKey, type EnvConfig } from '../../env';
+import { createAnthropicAdapter } from './anthropic';
+import { createGoogleMonitoringAdapter } from './google-monitoring';
+import type { CollectCtx } from './http';
+import { createOpenAIAdapter } from './openai';
 
-// SPEC 2.4 공식 어댑터 계약. 실제 OpenAI / Anthropic / Google Monitoring 수집기는 Phase 3 에서 구현한다.
-// Phase 1 에서는 등록된 어댑터가 없으므로 모든 공식 스트림이 `not_configured` 로 표시된다.
+// SPEC 2.4 공식 어댑터 계약 (Phase 3 구현)
 
-export type CollectCtx = {
-  nowUtc: number;
-  signal: AbortSignal;
-  fetch: typeof fetch;
-};
+export type { CollectCtx } from './http';
 
 export type Snapshot = {
   rows: NormalizedRow[];
   range: Range;
+  /** 관측 기준 범위 [start, asOf) — 동기화 후 checkpoint coverage 로 저장 */
   coverage: Range | null;
   upstreamWatermarkUtc: number | null;
+  /** 확정 워터마크 (Anthropic 은 asOf 와 분리, 그 외는 coverage 종료와 동일) */
+  completeUntilUtc: number | null;
 };
 
 export interface OfficialAdapter {
@@ -25,9 +28,29 @@ export interface OfficialAdapter {
   probe(stream: OfficialStream, ctx: CollectCtx): Promise<'available' | 'empty'>;
 }
 
-/** 구현된 공식 어댑터 목록 (Phase 1: 비어 있음) */
-export const officialAdapters: readonly OfficialAdapter[] = [];
+const IMPLEMENTED: Record<Provider, readonly OfficialStream[]> = {
+  gpt: ['openai_completions', 'openai_costs'],
+  claude: ['anthropic_usage', 'anthropic_cost'],
+  gemini: ['google_vertex', 'google_developer_requests', 'google_developer_input'],
+};
 
 export function isOfficialStreamImplemented(provider: Provider, stream: OfficialStream): boolean {
-  return officialAdapters.some((a) => a.provider === provider && a.streams().includes(stream));
+  return IMPLEMENTED[provider].includes(stream);
+}
+
+/** 환경 설정으로 공식 어댑터 생성 (미설정이면 null). 키 원문은 어댑터 내부에서만 사용 */
+export function createOfficialAdapter(provider: Provider, env: EnvConfig): OfficialAdapter | null {
+  const scopeKey = officialScopeKey(provider, env);
+  if (!scopeKey) return null;
+  if (provider === 'gpt' && env.openai.key) return createOpenAIAdapter({ key: env.openai.key, scopeKey });
+  if (provider === 'claude' && env.anthropic.key) return createAnthropicAdapter({ key: env.anthropic.key, scopeKey });
+  if (provider === 'gemini' && env.gcp.projectId && env.gcp.mode)
+    return createGoogleMonitoringAdapter({
+      projectId: env.gcp.projectId,
+      mode: env.gcp.mode,
+      scopeKey,
+      developerInputMetric: env.gcp.developerInputMetric,
+      developerLimitName: env.gcp.developerLimitName,
+    });
+  return null;
 }

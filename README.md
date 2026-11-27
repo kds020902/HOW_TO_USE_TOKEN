@@ -12,7 +12,7 @@ Gemini · Claude · GPT 사용량을 **KST(Asia/Seoul)** 기준으로 집계해 
 | --- | --- | --- |
 | 1 | SQLite 마이그레이션, KST 기간·목표·burn-rate·비용 배분, Demo 서비스, API 라우트, 3개 화면 | **완료** |
 | 2 | 로컬 CLI 파서(Claude Code / Codex CLI / Gemini CLI), 증분 동기화 | **완료** |
-| 3 | 공식 API 수집기(OpenAI / Anthropic / Google Cloud Monitoring) | 예정: 현재 `not_configured` 스텁 |
+| 3 | 공식 API 수집기(OpenAI / Anthropic / Google Cloud Monitoring), 부분 실패 복구 | **완료** (실제 키 연결 테스트는 자격증명이 없어 미실행) |
 
 ## 요구 사항
 
@@ -49,6 +49,26 @@ npm run build
 | `tests/adapters/local/gemini-chat.test.ts` | JSON/JSONL, `$set.messages` dedup, patch/rewind, cache·tool·thought 매핑, 삭제·손상 시 보존 |
 | `tests/adapters/local/local-sync.integration.test.ts` | 멱등성, BOM·CRLF·멀티바이트·불완전 tail, append/replay 판정, symlink·junction 거부, 실패 격리·rollback, 상한·재개 |
 | `tests/routes/local-dashboard.integration.test.tsx` | CLI 하나·키 0개 환경의 KPI/상태, Local→All, 중복 읽기·보존 만료, probe 분리, 노출 금지 canary |
+
+| `tests/adapters/official/openai-adapter.test.ts` | URL·인증·`group_by`·1h/1d·범위 경계, 페이지, epoch 검증, `$1.25` → 1,250,000 micros, 비용 KST 추정 배지 |
+| `tests/adapters/official/anthropic-adapter.test.ts` | version·beta 헤더, x-api-key, flat schema, TTL 합산, fractional cents `41280` → 412.80 USD, 410 cursor 재시작, 24h 지연, beta 거절 시 기존 데이터 보존 |
+| `tests/adapters/official/google-monitoring.test.ts` | ADC read-only scope, FULL·ALIGN_SUM, endTime 매핑, int64, series 중복 제거·region 합산, publisher 필터, Developer 요청·input quota |
+| `tests/adapters/official/official-sync.integration.test.ts` | 실패 8종(페이지 오류·401·403·429·5xx·timeout·oversize·반복 cursor) 후 행·coverage 보존, 빈 스냅샷 교체, 제공사 격리, 재시도 상한, alias 전환 |
+| `tests/routes/secret-boundary.test.tsx` | 합성 키·Authorization·GCP private key·upstream 원문이 HTML/API/DB/로그에 없음, 교차 origin 403, 클라이언트 코드 env 미접근 |
+
+## 공식 API 동기화 (Phase 3)
+
+`.env.local`에 자격증명을 넣고 `/settings`에서 연결 테스트와 수동 동기화를 실행합니다. 동기화할 때마다 최근 35일(KST)을 다시 받아 소급 정정을 반영합니다.
+
+| 제공사 | 엔드포인트 | 저장 단위 | 지연 정책 |
+| --- | --- | --- | --- |
+| OpenAI | `organization/usage/completions` (1h, 모델별) · `organization/costs` (1d) | 시간별 사용량, UTC 일 비용(모델 미배정) | 사용량은 조회 종료 2시간 전까지, 비용은 마감된 UTC 날짜만. KST 날짜에는 15h/9h 비례로 추정 배분 |
+| Anthropic | `organizations/analytics/usage` · `cost` (1h, 모델별, beta 헤더) | 시간별 사용량·비용(센트 분수 → USD) | 관측 기준 시각(asOf)은 갱신 시각(`data_refreshed_at`) 기준, 최근 24시간은 정산 지연 가능 → 부분 표시 |
+| Google | Cloud Monitoring `timeSeries.list` (ADC, `monitoring.read`) | Vertex 모델별 토큰·호출 수 / Developer 요청 수(+선택 입력 quota) | 조회 종료 1시간 전까지. 비용 미제공 |
+
+- 스트림마다 전체 범위를 받아 검증한 뒤 기존 행과 함께 한 트랜잭션에서 교체합니다. 실패하면 기존 행과 coverage를 그대로 두고 `stale`로 표시합니다.
+- HTTP 429·5xx·일시적 네트워크 오류만 최대 2회 재시도합니다(500ms, 1000ms 간격, `Retry-After`가 있으면 따름). 제한은 페이지당 15초, 제공사당 90초, 전체 5분입니다.
+- 계정 alias를 바꾸면 이전 계정 데이터는 숨겨지고, 다시 원래 alias로 돌아가면 그 데이터를 그대로 보여 줍니다.
 
 ## 로컬 CLI 동기화 (Phase 2)
 

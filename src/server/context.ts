@@ -1,6 +1,7 @@
 import 'server-only';
 
 import os from 'node:os';
+import type { GoogleAuthLike } from './adapters/official/http';
 import { openDatabase, type DB } from './db/connection';
 import { readEnv, type EnvConfig } from './env';
 
@@ -14,6 +15,14 @@ export type AppContext = {
   env: () => EnvConfig;
   homeDir: string;
   platform: NodeJS.Platform;
+  /** 공식 API 호출용 fetch (테스트 주입). 기본 globalThis.fetch */
+  fetch?: typeof fetch;
+  /** Google ADC 공급자 (테스트 주입). 기본 google-auth-library GoogleAuth */
+  googleAuth?: () => GoogleAuthLike;
+  /** 재시도 대기 (테스트 주입) */
+  sleep?: (ms: number) => Promise<void>;
+  /** 예산 계산용 시계 ms (테스트 주입) */
+  clock?: () => number;
 };
 
 type Holder = { ctx: AppContext | null; override: AppContext | null };

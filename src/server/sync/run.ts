@@ -1,12 +1,15 @@
 import 'server-only';
 
-import type { LiveSource, Provider, SourceStatus, SyncResponse, SyncResult } from '@/domain/types';
+import type { LiveSource, OfficialStream, Provider, SourceStatus, SyncResponse, SyncResult } from '@/domain/types';
+import { createOfficialAdapter, type OfficialAdapter } from '../adapters/official';
+import { OFFICIAL_LIMITS } from '../adapters/official/http';
 import type { AppContext } from '../context';
 import { getAppSettings, upsertCheckpoint } from '../db/repository';
 import { localScopeKey } from '../env';
 import { AppError, publicError } from '../errors';
 import { DEFAULT_SCAN_LIMITS } from '../adapters/local/scanner';
 import { probeLocalRoot, syncLocalProvider, type LocalSyncOptions } from './local';
+import { probeOfficialStream, syncOfficialStream, type OfficialRunDeps } from './official';
 import { tryAcquire } from './mutex';
 import { demoStatuses, probeItemKey, resolveLiveStreams } from './streams';
 
@@ -41,7 +44,7 @@ function overallStatus(results: SyncResult[], ran: number): SyncResponse['status
 /**
  * POST /api/sync 실행기. 프로세스 수준 mutex 를 획득하지 못하면 SYNC_IN_PROGRESS(409).
  * - Phase 2: 활성화된 로컬 CLI 스트림을 제공사별로 격리해 수집 (sync 당 읽기 예산 공유)
- * - 공식 API 수집기는 Phase 3 → not_configured
+ * - Phase 3: 설정된 공식 API 스트림을 제공사별 90초 예산으로 수집 (실패 스트림은 기존 데이터 보존)
  * - Demo 모드에서는 실동기화를 하지 않고 disabled_demo 결과로 'skipped'
  */
 export async function runSync(
@@ -64,10 +67,33 @@ export async function runSync(
     const budget = { remaining: localOpts.limits?.budgetBytes ?? DEFAULT_SCAN_LIMITS.budgetBytes };
     const results: SyncResult[] = [];
     let ran = 0;
-    for (const { def, status } of resolveLiveStreams(ctx)) {
+    const clock = ctx.clock ?? (() => Date.now());
+    const providerRun = new Map<Provider, { adapter: OfficialAdapter | null; deps: OfficialRunDeps }>();
+    for (const { def, status, state } of resolveLiveStreams(ctx)) {
       if (!matches(status, req)) continue;
       if (status.state === 'not_configured') {
         results.push(notConfiguredResult(status));
+        continue;
+      }
+      if (def.source === 'official_api') {
+        // 제공사별 90초 예산 (여러 스트림 공유), 한 스트림 실패가 다른 스트림 성공을 막지 않음
+        let run = providerRun.get(def.provider);
+        if (!run) {
+          run = {
+            adapter: createOfficialAdapter(def.provider, env),
+            deps: {
+              signal: AbortSignal.any([combined, AbortSignal.timeout(OFFICIAL_LIMITS.providerBudgetMs)]),
+              deadlineMs: clock() + OFFICIAL_LIMITS.providerBudgetMs,
+            },
+          };
+          providerRun.set(def.provider, run);
+        }
+        if (!run.adapter) {
+          results.push(notConfiguredResult({ ...status, state: 'not_configured' }));
+          continue;
+        }
+        ran++;
+        results.push(await syncOfficialStream(ctx, run.adapter, def.stream as OfficialStream, state.scopeKey, run.deps));
         continue;
       }
       if (def.source === 'local_cli') {
@@ -91,7 +117,7 @@ export async function runSync(
 /**
  * POST /api/settings/test — 연결 검증.
  * 로컬: root 탐색 가능 여부만 확인하고 파일 usage 는 소비하지 않는다(결과는 probe 체크포인트에 별도 저장).
- * 공식: Phase 3 전까지 not_configured.
+ * 공식: 최근 완결 1개 버킷을 목록 쿼리로 검증 (usage·watermark 영향 없음).
  */
 export async function runConnectionTest(
   ctx: AppContext,
@@ -106,7 +132,7 @@ export async function runConnectionTest(
     }
     const nowSec = Math.floor(ctx.nowMs() / 1000);
     const statuses: SourceStatus[] = [];
-    for (const { def, status } of resolveLiveStreams(ctx)) {
+    for (const { def, status, state } of resolveLiveStreams(ctx)) {
       if (!matches(status, req)) continue;
       if (def.source === 'local_cli') {
         const r = await probeLocalRoot(ctx, def.provider);
@@ -142,12 +168,25 @@ export async function runConnectionTest(
         });
         continue;
       }
+      const adapter = status.state === 'not_configured' ? null : createOfficialAdapter(def.provider, env);
+      if (!adapter) {
+        statuses.push({ ...status, state: 'not_configured', error: publicError('NOT_CONFIGURED', { provider: status.provider, stream: status.stream }) });
+        continue;
+      }
+      const clock = ctx.clock ?? (() => Date.now());
+      const r = await probeOfficialStream(ctx, adapter, def.stream as OfficialStream, state.scopeKey, {
+        signal: AbortSignal.timeout(OFFICIAL_LIMITS.providerBudgetMs),
+        deadlineMs: clock() + OFFICIAL_LIMITS.providerBudgetMs,
+      });
       statuses.push({
-        ...status,
-        error:
-          status.state === 'not_configured'
-            ? publicError('NOT_CONFIGURED', { provider: status.provider, stream: status.stream })
-            : status.error,
+        provider: def.provider,
+        source: 'official_api',
+        stream: def.stream,
+        state: r.code ? 'error' : r.result === 'empty' ? 'empty' : 'ready',
+        lastAttemptUtc: nowSec,
+        lastSuccessUtc: r.code ? null : nowSec,
+        coverage: null,
+        error: r.code ? publicError(r.code, { provider: def.provider, stream: def.stream, retryAfterSec: r.retryAfterSec }) : null,
       });
     }
     return { statuses };

@@ -92,18 +92,18 @@ function knownCode(code: string | null): ErrorCode | null {
   return code !== null && code in ERROR_MESSAGES ? (code as ErrorCode) : null;
 }
 
+function stateField(cp: FullCheckpoint | null, name: string): unknown {
+  if (!cp) return undefined;
+  try {
+    return (JSON.parse(cp.stateJson) as Record<string, unknown>)[name];
+  } catch {
+    return undefined;
+  }
+}
+
 function stateFromCheckpoint(cp: FullCheckpoint | null): SourceState {
   if (!cp) return 'not_synced';
-  if (cp.status === 'ok') {
-    const rowCount = (() => {
-      try {
-        return (JSON.parse(cp.stateJson) as { rowCount?: unknown }).rowCount;
-      } catch {
-        return undefined;
-      }
-    })();
-    return rowCount === 0 ? 'empty' : 'ready';
-  }
+  if (cp.status === 'ok') return stateField(cp, 'rowCount') === 0 ? 'empty' : 'ready';
   if (cp.status === 'partial') return 'partial';
   return cp.lastSuccessUtc !== null ? 'stale' : 'error';
 }
@@ -112,7 +112,7 @@ export type ResolvedStream = { def: StreamDef; state: StreamState; status: Sourc
 
 /**
  * Live 모드의 스트림 상태 해석.
- * - 공식: 구현된 어댑터 + 자격증명/alias 설정 시 활성 (Phase 1·2 에서는 구현 없음 → not_configured)
+ * - 공식: 자격증명 + 계정 alias(GCP 는 프로젝트·모드) 설정 시 활성. 현재 scope 의 체크포인트·행만 사용
  * - 로컬: 사용자 지정 root 가 있거나, 자동 감지 root 가 존재하거나, 과거 동기화 이력이 있으면 활성
  *   (이력이 있으면 root 가 사라져도 기존 합계를 보존해 보여 준다)
  */
@@ -143,6 +143,9 @@ export function resolveLiveStreams(ctx: AppContext): ResolvedStream[] {
         ? { startUtc: cp.coverageStartUtc, endUtc: cp.coverageEndUtc }
         : null;
     const asOf = def.source === 'official_api' ? (coverage?.endUtc ?? null) : (cp?.lastSuccessUtc ?? null);
+    // 확정 워터마크: Anthropic 은 asOf 와 분리된 값(24h 정산 지연), 그 외는 coverage 종료
+    const completeField = stateField(cp, 'completeUntilUtc');
+    const completeUntil = typeof completeField === 'number' ? Math.min(completeField, coverage?.endUtc ?? completeField) : (coverage?.endUtc ?? null);
     const state: StreamState = {
       provider: def.provider,
       source: def.source,
@@ -155,7 +158,7 @@ export function resolveLiveStreams(ctx: AppContext): ResolvedStream[] {
       state: sourceState,
       coverageStartUtc: def.source === 'official_api' ? (coverage?.startUtc ?? null) : null,
       asOfUtc: asOf,
-      completeUntilUtc: def.source === 'official_api' ? (coverage?.endUtc ?? null) : null,
+      completeUntilUtc: def.source === 'official_api' ? completeUntil : null,
       partial: cp?.status === 'partial',
     };
     const code = enabled && cp && cp.status !== 'ok' ? knownCode(cp.errorCode) : null;
@@ -187,7 +190,16 @@ export function resolveProbeStatuses(ctx: AppContext, resolved: ResolvedStream[]
       provider: def.provider,
       source: def.source,
       stream: def.stream,
-      state: status.state === 'not_configured' ? 'not_configured' : !cp ? 'not_synced' : cp.status === 'ok' ? 'ready' : 'error',
+      state:
+        status.state === 'not_configured'
+          ? 'not_configured'
+          : !cp
+            ? 'not_synced'
+            : cp.status !== 'ok'
+              ? 'error'
+              : stateField(cp, 'result') === 'empty'
+                ? 'empty'
+                : 'ready',
       lastAttemptUtc: cp?.lastAttemptUtc ?? null,
       lastSuccessUtc: cp?.lastSuccessUtc ?? null,
       coverage: null,
