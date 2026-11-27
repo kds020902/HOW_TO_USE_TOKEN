@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js
+.next/
+out/
+build/
+
+# Environment & Secrets (절대 커밋 금지)
+.env
+.env.*
+!.env.example
+*-service-account*.json
+
+# Local SQLite & Logs
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+sample-logs/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# TypeScript / Next 생성물
+*.tsbuildinfo
+next-env.d.ts
+coverage/
