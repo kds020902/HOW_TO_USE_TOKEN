@@ -33,3 +33,10 @@ Thumbs.db
 *.tsbuildinfo
 next-env.d.ts
 coverage/
+
+# V2: 에이전트 상태 DB·로컬 테스트 상태·credential JSON
+*.db-wal
+*.db-shm
+agent-checkpoints.db*
+*credentials*.json
+.vercel/
