@@ -52,6 +52,8 @@ export type CollectCtx = {
   deadlineMs?: number;
   /** Google ADC 토큰 공급자 */
   googleAuth?: () => GoogleAuthLike;
+  /** GCP_SERVICE_ACCOUNT_JSON 원문 (검증 후 이메일·키만 GoogleAuth 에 전달) */
+  serviceAccountJson?: string | null;
 };
 
 /** 스트림 스냅샷 단위 카운터: 페이지 수는 중복·재시도를 포함해 센다 */
@@ -145,6 +147,8 @@ export async function getJson(
   const clock = ctx.clock ?? (() => Date.now());
   for (let attempt = 0; ; attempt++) {
     if (ctx.signal.aborted) throw new UpstreamError('UPSTREAM_TIMEOUT');
+    // 남은 제공사 예산이 없으면 새 페이지 요청을 시작하지 않는다
+    if (ctx.deadlineMs !== undefined && clock() >= ctx.deadlineMs) throw new UpstreamError('UPSTREAM_TIMEOUT');
     counter.pages += 1;
     if (counter.pages > OFFICIAL_LIMITS.maxPages) throw new UpstreamError('UPSTREAM_LIMIT');
     let res: Response | null = null;
@@ -205,6 +209,14 @@ export async function getJson(
 /** RFC 3339 (초 단위, Z) */
 export function rfc3339(utcSec: number): string {
   return new Date(utcSec * 1000).toISOString().replace('.000Z', 'Z');
+}
+
+/** RFC 3339 (ms 허용) → 초 단위로 내림. offset 필수 */
+export function parseRfc3339Floor(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(raw)) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms / 1000) : null;
 }
 
 /** RFC 3339 → Unix 초 (정수 초만 허용) */

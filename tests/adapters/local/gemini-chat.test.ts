@@ -3,15 +3,15 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { geminiParser } from '@/server/adapters/local/gemini';
 import { asAsync } from '@/server/adapters/local/jsonl';
-import { makeContext, ms, utc } from '../../fixtures/factory';
+import { makeContext, type TestContext, ms, utc } from '../../fixtures/factory';
 import { appendLog, geminiMsg, geminiUser, lines, localRows, syncOnce, totalTokens, writeLog } from '../../fixtures/local-logs';
 
 const NOW = ms('2026-11-30T03:00:00Z');
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 let root: string;
 
-beforeEach(() => {
-  ctx = makeContext({ nowMs: NOW });
+beforeEach(async () => {
+  ctx = await makeContext({ nowMs: NOW });
   root = path.join(ctx.homeDir, '.gemini');
 });
 afterEach(() => ctx.cleanup());
@@ -103,32 +103,32 @@ describe('Gemini CLI chat', () => {
     writeLog(root, 'tmp/projhash1/chats/notes-session.json', JSON.stringify({ sessionId: 'x', messages: [geminiMsg('m', T(3), SPEC_CASE)] })); // 틀린 stem
     const r = await syncOnce(ctx, 'gemini');
     expect(r).toMatchObject({ state: 'ready', writtenRows: 2 });
-    expect(totalTokens(ctx, 'gemini')).toBe(145 + 15);
+    expect((await totalTokens(ctx, 'gemini'))).toBe(145 + 15);
     appendLog(jl, lines(JSON.stringify(geminiMsg('m2', T(4), { input: 1, output: 1, cached: 0 }))));
     const r2 = await syncOnce(ctx, 'gemini');
     expect(r2.writtenRows).toBe(1);
-    expect(totalTokens(ctx, 'gemini')).toBe(162);
+    expect((await totalTokens(ctx, 'gemini'))).toBe(162);
     // 같은 sessionId·message id 라도 다른 세션이면 별도 행
-    expect(new Set(localRows(ctx, 'gemini').map((x) => x.session_key)).size).toBe(2);
+    expect(new Set((await localRows(ctx, 'gemini')).map((x) => x.session_key)).size).toBe(2);
   });
 
   it('파일 삭제·읽을 수 없는 JSON 은 SQLite 기존 행 보존', async () => {
     const f = writeLog(root, 'tmp/p/chats/session-a.json', JSON.stringify({ sessionId: SID, messages: [geminiMsg('m1', T(1), SPEC_CASE)] }));
     await syncOnce(ctx, 'gemini');
-    expect(totalTokens(ctx, 'gemini')).toBe(145);
+    expect((await totalTokens(ctx, 'gemini'))).toBe(145);
     // 손상된 JSON 으로 교체 → 이전 스냅샷 유지, 부분 상태
     fs.writeFileSync(f, '{"sessionId": "gemini-session-1", "messages": [ {broken');
     const bad = await syncOnce(ctx, 'gemini');
     expect(bad.state).toBe('partial');
-    expect(totalTokens(ctx, 'gemini')).toBe(145);
+    expect((await totalTokens(ctx, 'gemini'))).toBe(145);
     // rewind 로 메시지가 사라져도 실제 소비는 되돌리지 않음
     fs.writeFileSync(f, JSON.stringify({ sessionId: SID, messages: [] }));
     await syncOnce(ctx, 'gemini');
-    expect(totalTokens(ctx, 'gemini')).toBe(145);
+    expect((await totalTokens(ctx, 'gemini'))).toBe(145);
     // 삭제 → 보존
     fs.rmSync(f);
     const gone = await syncOnce(ctx, 'gemini');
     expect(gone.state).toBe('ready');
-    expect(totalTokens(ctx, 'gemini')).toBe(145);
+    expect((await totalTokens(ctx, 'gemini'))).toBe(145);
   });
 });

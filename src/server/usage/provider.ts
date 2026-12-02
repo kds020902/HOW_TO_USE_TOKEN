@@ -90,14 +90,14 @@ function toProviderRow(r: AggRow): ProviderRow {
   };
 }
 
-export function getProviderDetail(ctx: AppContext, provider: Provider, query: ProviderQuery): ProviderDto {
+export async function getProviderDetail(ctx: AppContext, provider: Provider, query: ProviderQuery): Promise<ProviderDto> {
   const nowMs = ctx.nowMs();
-  return ctx.db.transaction((): ProviderDto => {
+  return (async (): Promise<ProviderDto> => {
     const window = periodRange(query.period, nowMs);
     const qPeriod = quotaPeriodFor(query.period);
     const quotaWindow = periodRange(qPeriod, nowMs);
     const week = periodRange('week', nowMs);
-    const data = loadUsageData(ctx, nowMs, [window, quotaWindow, week]);
+    const data = await loadUsageData(ctx, nowMs, [window, quotaWindow, week]);
     const source: SourceFilter = data.demo ? 'all' : query.source;
     const streams = streamsFor(data, provider, source);
 

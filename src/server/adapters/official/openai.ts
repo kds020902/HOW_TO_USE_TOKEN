@@ -140,8 +140,9 @@ async function collectCosts(cfg: Cfg, range: Range, ctx: CollectCtx): Promise<Sn
           sum += amountToMicros(amount.value, 'usd');
         }
         const prev = chunkDays.get(start);
-        // 페이지가 같은 날짜를 나눠 보내면 합산, 다른 chunk 에서 같은 날짜가 다시 오면 값 비교
-        chunkDays.set(start, (prev ?? 0n) + sum);
+        // 같은 UTC 날짜 버킷이 다시 오면 정규화 금액이 같을 때 한 번만 저장, 다르면 전체 교체 거부 (SPEC_V2 2.8)
+        if (prev !== undefined && prev !== sum) throw new UpstreamError('UPSTREAM_SCHEMA');
+        chunkDays.set(start, sum);
       }
       page = nextPageOf(body);
       if (page) assertFreshCursor(seen, page);

@@ -19,6 +19,8 @@ export type Snapshot = {
   upstreamWatermarkUtc: number | null;
   /** 확정 워터마크 (Anthropic 은 asOf 와 분리, 그 외는 coverage 종료와 동일) */
   completeUntilUtc: number | null;
+  /** 기존 행 교체 범위 (생략 시 조회 범위 전체). Anthropic 부분 null watermark 에서 유효 watermark 까지로 제한 */
+  replaceRange?: Range;
 };
 
 export interface OfficialAdapter {

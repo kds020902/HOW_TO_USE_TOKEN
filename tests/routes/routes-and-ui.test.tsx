@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import fs from 'node:fs';
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import Database from 'better-sqlite3';
+import { createClient } from '@libsql/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('next/navigation', async (importOriginal) => {
@@ -20,17 +20,18 @@ import ProviderPage from '@/app/providers/[provider]/page';
 import SettingsPage from '@/app/settings/page';
 import type { ApiResponse, DashboardDto, ProviderDto, SettingsDto, SourceStatus, SyncResponse } from '@/domain/types';
 import { setContextForTests } from '@/server/context';
+import { openFileDb } from '@/server/db/connection';
 import { tryAcquire } from '@/server/sync/mutex';
-import { makeContext, ms } from '../fixtures/factory';
+import { makeContext, type TestContext, ms } from '../fixtures/factory';
 
 const ORIGIN = 'http://127.0.0.1:3000';
 // 2026-11-27(금) 14:30 KST
 const NOW = ms('2026-11-27T05:30:00Z');
 
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 
-beforeEach(() => {
-  ctx = makeContext({ nowMs: NOW });
+beforeEach(async () => {
+  ctx = await makeContext({ nowMs: NOW });
   setContextForTests(ctx);
 });
 
@@ -211,18 +212,18 @@ describe('API: settings PATCH 검증', () => {
     expect(res.status).toBe(200);
     const body = await json<SettingsDto>(res);
     if (!body.ok) throw new Error('expected ok');
-    expect(body.data.localRoots.claude).toEqual({ configured: missing, effective: missing, detected: false });
+    expect(body.data.localRoots!.claude).toEqual({ configured: missing, effective: missing, detected: false });
     expect(body.data.quotas.map((q) => q.limit)).toEqual(['25.500000', 5000]);
     // 자동 root 복원
     const restore = await json<SettingsDto>(await patchSettingsRoute(send('/api/settings', 'PATCH', { localRoots: { claude: null } })));
     if (!restore.ok) throw new Error('expected ok');
-    expect(restore.data.localRoots.claude.configured).toBeNull();
+    expect(restore.data.localRoots!.claude.configured).toBeNull();
   });
 
   it('GET /api/settings: 키 원문은 응답에 포함되지 않고 설정 여부만', async () => {
     setContextForTests(null);
     ctx.cleanup();
-    ctx = makeContext({
+    ctx = await makeContext({
       nowMs: NOW,
       env: { OPENAI_ADMIN_KEY: 'sk-admin-CANARY-123', OPENAI_ACCOUNT_ALIAS: 'team-canary', ANTHROPIC_ADMIN_KEY: 'sk-ant-admin-CANARY' },
     });
@@ -234,8 +235,8 @@ describe('API: settings PATCH 검증', () => {
     const body = JSON.parse(text) as ApiResponse<SettingsDto>;
     if (!body.ok) throw new Error('expected ok');
     expect(body.data.officialConfigured).toEqual({ gemini: false, claude: false, gpt: true });
-    expect(body.data.localRoots.claude.detected).toBe(false);
-    expect(body.data.localRoots.claude.effective.startsWith(ctx.homeDir)).toBe(true);
+    expect(body.data.localRoots!.claude.detected).toBe(false);
+    expect(body.data.localRoots!.claude.effective.startsWith(ctx.homeDir)).toBe(true);
     // Phase 3: 키 + alias 가 있는 OpenAI 공식 스트림만 활성(not_synced), alias 없는 Anthropic 은 미설정
     const byStream = Object.fromEntries(body.data.sourceStatuses.map((s) => [s.stream, s.state]));
     expect(byStream).toMatchObject({
@@ -264,7 +265,7 @@ describe('API: Demo 모드', () => {
     expect(d.cards.flatMap((c) => c.connections).every((s) => s.state === 'disabled_demo')).toBe(true);
     expect(d.combinedRemaining.includedProviders).toEqual(['gemini', 'claude', 'gpt']);
     expect(d.cards.every((c) => c.weeklyBurn[0]?.status !== 'no_limit')).toBe(true);
-    expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM usage_buckets').get()).toEqual({ n: 0 });
+    expect((await ctx.db.get('SELECT COUNT(*) AS n FROM usage_buckets'))).toEqual({ n: 0 });
 
     // 시계를 하루 옮기면 데모 날짜도 함께 이동하며 같은 시각에는 같은 결과
     const again = await json<DashboardDto>(await getUsageRoute(get('/api/usage?period=last7')));
@@ -356,9 +357,10 @@ describe('API: sync / 연결 test / 상태 코드', () => {
   });
 
   it('DB 잠금은 503 DB_BUSY(retryable), DB 오류는 500 INTERNAL (원문 비노출)', async () => {
-    ctx.db.pragma('busy_timeout = 0');
-    const locker = new Database(ctx.dbFile);
-    locker.exec('BEGIN IMMEDIATE');
+    const original = ctx.db;
+    ctx.db = await openFileDb(`file:${ctx.dbFile}`, { busyTimeoutMs: 0 });
+    const locker = createClient({ url: `file:${ctx.dbFile}` });
+    const lockTx = await locker.transaction('write');
     try {
       const res = await patchSettingsRoute(send('/api/settings', 'PATCH', { demoEnabled: true }));
       expect(res.status).toBe(503);
@@ -367,8 +369,11 @@ describe('API: sync / 연결 test / 상태 코드', () => {
         error: { code: 'DB_BUSY', message: '데이터베이스가 사용 중입니다. 잠시 후 다시 시도하세요.', retryable: true },
       });
     } finally {
-      locker.exec('ROLLBACK');
+      await lockTx.rollback();
+      lockTx.close();
       locker.close();
+      ctx.db.close();
+      ctx.db = original;
     }
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     ctx.db.close();

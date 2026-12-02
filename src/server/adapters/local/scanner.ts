@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ErrorCode, Provider } from '@/domain/types';
 import { hashParts } from './common';
-import type { LocalParser } from './index';
+import type { LocalParser, ParserMeta } from './index';
 import { MAX_LINE_BYTES } from './jsonl';
 
 // 로컬 로그 root 해석 · 안전한 파일 탐색 · 바이트 읽기 (SPEC 2.5)
@@ -91,6 +91,8 @@ export type DiscoveredFile = {
   canonicalPathKey: string;
   itemKey: string;
   format: 'jsonl' | 'json';
+  /** 검증된 파일별 메타 (Antigravity 대화 디렉터리명 원래 표기) */
+  parserMeta?: ParserMeta;
 };
 
 export type Discovery = {
@@ -99,7 +101,17 @@ export type Discovery = {
   rejected: number;
   /** 깊이 상한 등으로 일부 디렉터리를 건너뜀 */
   limited: boolean;
+  /** 시작점이 하나라도 존재했는지 (미사용 판정 보조) */
+  startFound: boolean;
 };
+
+/** 탐색 중 권한 오류 — 미사용으로 숨기지 않고 LOG_ACCESS_DENIED 로 보고 */
+export class AccessDeniedError extends Error {
+  constructor() {
+    super('LOG_ACCESS_DENIED');
+    this.name = 'AccessDeniedError';
+  }
+}
 
 function within(child: string, root: string, platform: NodeJS.Platform): boolean {
   const c = canonicalKey(child, platform);
@@ -108,9 +120,42 @@ function within(child: string, root: string, platform: NodeJS.Platform): boolean
   return c === r || c.startsWith(r.endsWith(sep) ? r : r + sep);
 }
 
+function isDenied(e: unknown): boolean {
+  const code = errnoCode(e);
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+type SegCheck = 'dir' | 'file' | 'missing' | 'rejected';
+
+/** lstat 로 한 경로를 점검: symlink/junction/reparse 는 rejected, ENOENT 는 missing, 권한 오류는 throw */
+async function checkPath(full: string, want: 'dir' | 'file', realRoot: string, platform: NodeJS.Platform): Promise<SegCheck> {
+  let lst: fs.Stats;
+  try {
+    lst = await fs.promises.lstat(full);
+  } catch (e) {
+    if (isDenied(e)) throw new AccessDeniedError();
+    return 'missing';
+  }
+  if (lst.isSymbolicLink()) return 'rejected';
+  if (want === 'dir' ? !lst.isDirectory() : !lst.isFile()) return 'missing';
+  let real: string;
+  try {
+    real = await fs.promises.realpath(full);
+  } catch (e) {
+    if (isDenied(e)) throw new AccessDeniedError();
+    return 'missing';
+  }
+  // reparse 경로(어휘 경로 ≠ realpath) 또는 root 경계 밖은 거부
+  if (canonicalKey(real, platform) !== canonicalKey(full, platform) || !within(real, realRoot, platform)) return 'rejected';
+  return want;
+}
+
 /**
- * realRoot/{parser.topDir} 아래를 재귀 탐색해 파서 패턴에 맞는 파일을 canonical 경로 순으로 반환.
- * 심볼릭 링크·junction 은 따라가지 않으며, realpath 가 어휘 경로와 다르거나 root 밖이면 거부한다.
+ * parser.discoveryRoots 의 각 시작점 아래에서 파서 패턴에 맞는 파일을 canonical 경로 순으로 반환한다.
+ * - 시작점의 각 세그먼트부터 lstat·realpath 경계를 점검해 symlink·junction·reparse 우회를 거부
+ * - fixedChildPath 가 있으면 시작점 바로 아래 디렉터리만 나열한 뒤 고정 상대 경로만 검사 (Antigravity)
+ * - 그 외는 재귀 탐색 (깊이 상한)
+ * - ENOENT 는 빈 결과, EACCES/EPERM 은 AccessDeniedError
  */
 export async function discoverFiles(
   realRoot: string,
@@ -121,63 +166,117 @@ export async function discoverFiles(
   const out: DiscoveredFile[] = [];
   let rejected = 0;
   let limited = false;
-  const start = path.join(realRoot, parser.topDir);
+  let startFound = false;
+
+  const accept = async (full: string, segs: string[], meta?: ParserMeta) => {
+    const format = parser.matches(segs, platform);
+    if (!format) return; // 틀린 stem / 구조
+    const check = await checkPath(full, 'file', realRoot, platform);
+    if (check === 'rejected') {
+      rejected++;
+      return;
+    }
+    if (check !== 'file') return;
+    const real = await fs.promises.realpath(full);
+    const key = canonicalKey(real, platform);
+    out.push({ realPath: real, canonicalPathKey: key, itemKey: fileItemKey(parser.provider, key), format, ...(meta ? { parserMeta: meta } : {}) });
+  };
+
+  const readDir = async (dir: string): Promise<fs.Dirent[]> => {
+    try {
+      return await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      if (isDenied(e)) throw new AccessDeniedError();
+      return [];
+    }
+  };
+
   const walk = async (dir: string, segments: string[], depth: number): Promise<void> => {
     if (depth > limits.maxDepth) {
       limited = true;
       return;
     }
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
+    for (const ent of await readDir(dir)) {
       const full = path.join(dir, ent.name);
       const segs = [...segments, ent.name];
-      let lst: fs.Stats;
-      try {
-        lst = await fs.promises.lstat(full);
-      } catch {
-        continue;
-      }
-      if (ent.isSymbolicLink() || lst.isSymbolicLink()) {
+      if (ent.isSymbolicLink()) {
         rejected++; // symlink / junction 은 따라가지 않음
         continue;
       }
-      if (lst.isDirectory()) {
-        await walk(full, segs, depth + 1);
+      if (ent.isDirectory()) {
+        const c = await checkPath(full, 'dir', realRoot, platform);
+        if (c === 'rejected') rejected++;
+        else if (c === 'dir') await walk(full, segs, depth + 1);
         continue;
       }
-      if (!lst.isFile()) continue;
-      const format = parser.matches(segs);
-      if (!format) continue; // 틀린 stem / 구조
-      let real: string;
-      try {
-        real = await fs.promises.realpath(full);
-      } catch {
-        continue;
-      }
-      // reparse 경로(어휘 경로 ≠ realpath) 또는 root 경계 밖은 거부
-      if (canonicalKey(real, platform) !== canonicalKey(full, platform) || !within(real, realRoot, platform)) {
-        rejected++;
-        continue;
-      }
-      const key = canonicalKey(real, platform);
-      out.push({ realPath: real, canonicalPathKey: key, itemKey: fileItemKey(parser.provider, key), format });
+      if (ent.isFile()) await accept(full, segs);
     }
   };
-  try {
-    const st = await fs.promises.lstat(start);
-    if (st.isDirectory() && !st.isSymbolicLink()) await walk(start, [parser.topDir], 1);
-    else if (st.isSymbolicLink()) rejected++;
-  } catch {
-    // topDir 없음 → 빈 목록
+
+  for (const rootSegs of parser.discoveryRoots) {
+    // 시작점의 각 세그먼트 점검
+    let dir = realRoot;
+    let ok = true;
+    for (const seg of rootSegs) {
+      dir = path.join(dir, seg);
+      const c = await checkPath(dir, 'dir', realRoot, platform);
+      if (c === 'rejected') rejected++;
+      if (c !== 'dir') {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    startFound = true;
+    if (parser.fixedChildPath) {
+      for (const ent of await readDir(dir)) {
+        const childDir = path.join(dir, ent.name);
+        if (ent.isSymbolicLink()) {
+          rejected++;
+          continue;
+        }
+        if (!ent.isDirectory()) continue;
+        const c = await checkPath(childDir, 'dir', realRoot, platform);
+        if (c === 'rejected') {
+          rejected++;
+          continue;
+        }
+        if (c !== 'dir') continue;
+        // 고정 상대 경로의 중간 세그먼트도 각각 점검
+        let cur = childDir;
+        let valid = true;
+        for (const seg of parser.fixedChildPath.slice(0, -1)) {
+          cur = path.join(cur, seg);
+          const sc = await checkPath(cur, 'dir', realRoot, platform);
+          if (sc === 'rejected') rejected++;
+          if (sc !== 'dir') {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) continue;
+        const file = path.join(cur, parser.fixedChildPath[parser.fixedChildPath.length - 1] as string);
+        await accept(file, [...rootSegs, ent.name, ...parser.fixedChildPath], { conversationId: ent.name });
+      }
+    } else {
+      await walk(dir, [...rootSegs], rootSegs.length);
+    }
   }
   out.sort((a, b) => (a.canonicalPathKey < b.canonicalPathKey ? -1 : a.canonicalPathKey > b.canonicalPathKey ? 1 : 0));
-  return { files: out, rejected, limited };
+  return { files: out, rejected, limited, startFound };
 }
+
+/** 스트림의 탐색 시작점이 하나라도 존재하는지 (동기, 상태 표시용 — 파일 내용은 읽지 않음) */
+export function discoveryStartExists(root: string, parser: LocalParser): boolean {
+  return parser.discoveryRoots.some((segs) => {
+    try {
+      return fs.statSync(path.join(root, ...segs)).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
 
 // ---------------------------------------------------------------------------
 // 파일 핸들 읽기

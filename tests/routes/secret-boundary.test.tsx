@@ -18,7 +18,7 @@ import DashboardPage from '@/app/page';
 import ProviderPage from '@/app/providers/[provider]/page';
 import SettingsPage from '@/app/settings/page';
 import { setContextForTests } from '@/server/context';
-import { makeContext, ms } from '../fixtures/factory';
+import { makeContext, type TestContext, ms } from '../fixtures/factory';
 import { antPage, json, mockFetch } from '../fixtures/official-mock';
 
 // 합성 비밀값 canary (실제 키 아님)
@@ -30,7 +30,7 @@ const UPSTREAM_RAW = 'UPSTREAM-RAW-CANARY-detail';
 const CANARIES = [OPENAI_KEY, ANT_KEY, ALIAS, 'CANARY-openai', 'CANARY-anthropic', 'CANARYPRIVATEKEYMATERIAL', 'BEGIN PRIVATE KEY', UPSTREAM_RAW, 'Bearer '];
 
 const ORIGIN = 'http://127.0.0.1:3000';
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 let logs: string[];
 
 function get(p: string) {
@@ -48,8 +48,8 @@ function expectClean(text: string, where: string, opts: { allowLocalPaths?: bool
   }
 }
 
-beforeEach(() => {
-  ctx = makeContext({
+beforeEach(async () => {
+  ctx = await makeContext({
     nowMs: ms('2026-11-27T05:30:00Z'),
     env: {
       OPENAI_ADMIN_KEY: OPENAI_KEY,
@@ -99,7 +99,7 @@ describe('비밀값 경계 (synthetic canary)', () => {
     const settings = JSON.parse(texts[3]![1]) as { data: { officialConfigured: Record<string, boolean> } };
     expect(settings.data.officialConfigured).toEqual({ gemini: true, claude: true, gpt: true });
     // DB 에도 원문·키를 저장하지 않는다
-    const dump = JSON.stringify(ctx.db.prepare('SELECT * FROM sync_checkpoints').all()) + JSON.stringify(ctx.db.prepare('SELECT * FROM usage_buckets').all());
+    const dump = JSON.stringify((await ctx.db.all('SELECT * FROM sync_checkpoints'))) + JSON.stringify((await ctx.db.all('SELECT * FROM usage_buckets')));
     expectClean(dump, 'sqlite');
   });
 

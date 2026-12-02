@@ -79,7 +79,7 @@ export function formatKstRange(r: Range): string {
 }
 
 export function modelLabel(model: string): string {
-  if (model === MODEL_UNKNOWN) return '알 수 없음';
+  if (model === MODEL_UNKNOWN) return '모델 미분류'; // 예: Gemini Developer 요청 전용 행 (SPEC_V2 2.8)
   if (model === MODEL_UNATTRIBUTED) return '모델 미배정';
   return model;
 }
@@ -134,7 +134,8 @@ export const STREAM_LABELS: Record<string, string> = {
   google_developer_input: 'Gemini API 입력 quota',
   claude_transcript: 'Claude Code 로그',
   codex_rollout: 'Codex CLI 로그',
-  gemini_chat: 'Gemini CLI 로그',
+  gemini_chat: 'Gemini CLI',
+  antigravity_transcript: 'Google Antigravity',
 };
 
 export function streamLabel(stream: string): string {

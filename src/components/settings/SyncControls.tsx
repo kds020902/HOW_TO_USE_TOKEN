@@ -14,7 +14,17 @@ const STATUS_LABEL: Record<SyncResponse['status'], string> = {
   skipped: '건너뜀 (설정된 소스 없음 또는 데모)',
 };
 
-export function SyncControls({ sourceStatuses, demoEnabled }: { sourceStatuses: SourceStatus[]; demoEnabled: boolean }) {
+export function SyncControls({
+  sourceStatuses,
+  demoEnabled,
+  deploymentMode = 'local',
+}: {
+  sourceStatuses: SourceStatus[];
+  demoEnabled: boolean;
+  deploymentMode?: 'local' | 'cloud';
+}) {
+  // Local Demo 의 실동기화 제한은 V1 유지, Cloud 의 공식 수집은 표시 모드와 독립
+  const blocked = demoEnabled && deploymentMode === 'local';
   const { state, mutate } = useMutation<SyncResponse>();
   const busy = state.status === 'pending';
   const lastSuccess = sourceStatuses.reduce<number | null>(
@@ -28,7 +38,7 @@ export function SyncControls({ sourceStatuses, demoEnabled }: { sourceStatuses: 
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          disabled={demoEnabled || busy}
+          disabled={blocked || busy}
           onClick={() => run({})}
           className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-sm text-white disabled:opacity-40"
         >
@@ -38,7 +48,7 @@ export function SyncControls({ sourceStatuses, demoEnabled }: { sourceStatuses: 
           <button
             key={p}
             type="button"
-            disabled={demoEnabled || busy}
+            disabled={blocked || busy}
             onClick={() => run({ provider: p })}
             className="rounded-md border border-slate-300 px-3 py-1.5 text-sm disabled:opacity-40"
           >
@@ -47,7 +57,7 @@ export function SyncControls({ sourceStatuses, demoEnabled }: { sourceStatuses: 
         ))}
       </div>
       <p className="mt-2 text-xs text-slate-500">
-        {demoEnabled ? '데모 모드에서는 실동기화를 사용할 수 없습니다.' : `마지막 성공: ${formatKstDateTime(lastSuccess)}`}
+        {blocked ? '데모 모드에서는 실동기화를 사용할 수 없습니다.' : `마지막 성공: ${formatKstDateTime(lastSuccess)}`}
       </p>
       <p className="text-xs text-slate-400">
         자동 백그라운드 동기화는 없습니다. 상태 요약:{' '}

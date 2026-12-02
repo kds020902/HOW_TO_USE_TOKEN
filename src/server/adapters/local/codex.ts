@@ -112,7 +112,7 @@ export const codexParser: LocalParser = {
   provider: 'gpt',
   stream: STREAM,
   parserVersion: CODEX_PARSER_VERSION,
-  topDir: 'sessions',
+  discoveryRoots: [['sessions']],
   matches(segments) {
     // sessions/YYYY/MM/DD/rollout-*.jsonl
     if (segments.length !== 5 || segments[0] !== 'sessions') return null;

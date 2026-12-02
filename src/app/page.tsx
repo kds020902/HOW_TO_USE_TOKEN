@@ -5,7 +5,7 @@ import { UsageFilters } from '@/components/UsageFilters';
 import { UsageStackedChart } from '@/components/UsageStackedChart';
 import { Badge, EmptyState, Panel } from '@/components/ui';
 import { formatKstDateTime, formatKstRange } from '@/domain/format';
-import { getContext } from '@/server/context';
+import { requirePageContext } from '@/server/auth/page';
 import { normalizePageFilter } from '@/server/schemas';
 import { getDashboard } from '@/server/usage/dashboard';
 
@@ -16,7 +16,7 @@ type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 
 export default async function DashboardPage({ searchParams }: { searchParams: SearchParams }) {
   const query = normalizePageFilter(await searchParams);
-  const dto = getDashboard(getContext(), query);
+  const dto = await getDashboard(await requirePageContext(), query);
   const noData = dto.tokens.value === null && dto.cost.costUsd === null;
   return (
     <div className="space-y-6">

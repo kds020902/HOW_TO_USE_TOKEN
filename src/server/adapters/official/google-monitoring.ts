@@ -1,5 +1,6 @@
 import 'server-only';
 
+import { createPrivateKey } from 'node:crypto';
 import { HOUR_SEC, floorToHour } from '@/domain/kst';
 import { MODEL_UNKNOWN, type OfficialStream, type Range } from '@/domain/types';
 import { normalizeModel } from '../local/common';
@@ -49,31 +50,94 @@ export function filterValue(v: string): string {
   return JSON.stringify(v);
 }
 
-export function vertexFilter(metric: string): string {
-  return `metric.type = ${filterValue(metric)} AND resource.type = ${filterValue('aiplatform.googleapis.com/PublisherModel')} AND resource.labels.publisher = ${filterValue('google')}`;
+/** metrics scope 가 다른 프로젝트를 포함할 수 있으므로 모든 조회에 project selector 를 결합 (SPEC_V2 2.8) */
+function projectSelector(projectId: string): string {
+  return `project = ${filterValue(projectId)}`;
+}
+
+export function vertexFilter(metric: string, projectId: string): string {
+  return `${projectSelector(projectId)} AND metric.type = ${filterValue(metric)} AND resource.type = ${filterValue('aiplatform.googleapis.com/PublisherModel')} AND resource.labels.publisher = ${filterValue('google')}`;
 }
 
 export function developerRequestFilter(projectId: string): string {
-  return `metric.type = ${filterValue(DEV_REQUEST_METRIC)} AND resource.type = ${filterValue('consumed_api')} AND resource.labels.service = ${filterValue('generativelanguage.googleapis.com')} AND resource.labels.project_id = ${filterValue(projectId)}`;
+  return `${projectSelector(projectId)} AND metric.type = ${filterValue(DEV_REQUEST_METRIC)} AND resource.type = ${filterValue('consumed_api')} AND resource.labels.service = ${filterValue('generativelanguage.googleapis.com')} AND resource.labels.project_id = ${filterValue(projectId)}`;
 }
 
-export function developerInputFilter(metric: string, limitName: string): string {
-  return `metric.type = ${filterValue(metric)} AND resource.type = ${filterValue('generativelanguage.googleapis.com/Location')} AND metric.labels.limit_name = ${filterValue(limitName)}`;
+export function developerInputFilter(metric: string, limitName: string, projectId: string): string {
+  return `${projectSelector(projectId)} AND metric.type = ${filterValue(metric)} AND resource.type = ${filterValue('generativelanguage.googleapis.com/Location')} AND metric.labels.limit_name = ${filterValue(limitName)}`;
 }
 
-async function defaultGoogleAuth(): Promise<GoogleAuthLike> {
-  const { GoogleAuth } = await import('google-auth-library');
-  return new GoogleAuth({ scopes: [MONITORING_READ_SCOPE] }) as unknown as GoogleAuthLike;
-}
+export type ServiceAccountCredentials = { client_email: string; private_key: string; project_id: string | null };
 
-async function accessToken(ctx: CollectCtx): Promise<string> {
+const SA_MAX_BYTES = 32 * 1024;
+const SA_EMAIL = /^[A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{1,253}\.iam\.gserviceaccount\.com$/;
+const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
+/**
+ * GCP_SERVICE_ACCOUNT_JSON 검증: 최대 32 KiB UTF-8 JSON, service_account 유형, client_email, PEM private_key.
+ * JSON 구문 검증 이후 PEM 에 literal "\n" 이 남았으면 개행으로 정규화하고 키를 파싱해 형식을 확인한다.
+ * 클라이언트 지정 URL·external account 실행 설정은 전달하지 않는다. 불량이면 NOT_CONFIGURED (fallback 없음)
+ */
+export function parseServiceAccountJson(raw: string): ServiceAccountCredentials {
+  if (Buffer.byteLength(raw, 'utf8') > SA_MAX_BYTES) throw new UpstreamError('NOT_CONFIGURED');
+  let o: unknown;
   try {
-    const auth = ctx.googleAuth ? ctx.googleAuth() : await defaultGoogleAuth();
-    const t = await auth.getAccessToken();
-    const token = typeof t === 'string' ? t : (t && typeof t === 'object' ? t.token : null);
+    o = JSON.parse(raw);
+  } catch {
+    throw new UpstreamError('NOT_CONFIGURED');
+  }
+  if (typeof o !== 'object' || o === null || Array.isArray(o)) throw new UpstreamError('NOT_CONFIGURED');
+  const j = o as Record<string, unknown>;
+  if (j.type !== 'service_account') throw new UpstreamError('NOT_CONFIGURED');
+  if (typeof j.client_email !== 'string' || !SA_EMAIL.test(j.client_email)) throw new UpstreamError('NOT_CONFIGURED');
+  if (typeof j.private_key !== 'string') throw new UpstreamError('NOT_CONFIGURED');
+  let pem = j.private_key;
+  if (pem.includes('\\n')) pem = pem.replace(/\\n/g, '\n');
+  if (!/^-----BEGIN PRIVATE KEY-----\n[\s\S]+\n-----END PRIVATE KEY-----\n?$/.test(pem)) throw new UpstreamError('NOT_CONFIGURED');
+  try {
+    createPrivateKey({ key: pem, format: 'pem' });
+  } catch {
+    throw new UpstreamError('NOT_CONFIGURED');
+  }
+  if (j.project_id !== undefined && (typeof j.project_id !== 'string' || !PROJECT_ID.test(j.project_id)))
+    throw new UpstreamError('NOT_CONFIGURED');
+  return { client_email: j.client_email, private_key: pem, project_id: (j.project_id as string | undefined) ?? null };
+}
+
+async function defaultGoogleAuth(ctx: CollectCtx, projectId: string): Promise<GoogleAuthLike> {
+  const { GoogleAuth } = await import('google-auth-library');
+  if (ctx.serviceAccountJson) {
+    // 검증된 이메일·키만 전달 (로컬에서도 JSON 이 있으면 우선)
+    const sa = parseServiceAccountJson(ctx.serviceAccountJson);
+    return new GoogleAuth({
+      credentials: { client_email: sa.client_email, private_key: sa.private_key },
+      projectId,
+      scopes: [MONITORING_READ_SCOPE],
+    }) as unknown as GoogleAuthLike;
+  }
+  return new GoogleAuth({ scopes: [MONITORING_READ_SCOPE] }) as unknown as GoogleAuthLike; // 로컬 ADC / GOOGLE_APPLICATION_CREDENTIALS
+}
+
+async function accessToken(ctx: CollectCtx, projectId: string): Promise<string> {
+  let auth: GoogleAuthLike;
+  try {
+    auth = ctx.googleAuth ? ctx.googleAuth() : await defaultGoogleAuth(ctx, projectId);
+  } catch (e) {
+    if (e instanceof UpstreamError) throw e;
+    throw new UpstreamError('INVALID_CREDENTIALS');
+  }
+  // 토큰 발급도 공식 sync timeout/abort 범위 안에서
+  const aborted = new Promise<never>((_, reject) => {
+    if (ctx.signal.aborted) reject(new UpstreamError('UPSTREAM_TIMEOUT'));
+    ctx.signal.addEventListener('abort', () => reject(new UpstreamError('UPSTREAM_TIMEOUT')), { once: true });
+  });
+  try {
+    const t = await Promise.race([auth.getAccessToken(), aborted]);
+    const token = typeof t === 'string' ? t : t && typeof t === 'object' ? t.token : null;
     if (!token) throw new Error('no token');
     return token;
-  } catch {
+  } catch (e) {
+    if (e instanceof UpstreamError) throw e;
     throw new UpstreamError('INVALID_CREDENTIALS'); // ADC 없음/만료 — 원문 비노출
   }
 }
@@ -148,7 +212,10 @@ async function listPoints(
         const key = `${identity}|${end}`;
         if (seenPoints.has(key)) continue; // 동일 series point 중복은 한 번
         seenPoints.add(key);
-        points.push({ start, value, series: { metric: labelsOf(metric.labels), resource: labelsOf(resource.labels) } });
+        const resLabels = labelsOf(resource.labels);
+        // 같은 모델이라도 다른 프로젝트 series 는 합산하지 않는다
+        if (resLabels.project_id !== undefined && resLabels.project_id !== cfg.projectId) continue;
+        points.push({ start, value, series: { metric: labelsOf(metric.labels), resource: resLabels } });
       }
     }
     const next = body.nextPageToken;
@@ -164,11 +231,11 @@ function coverageOf(range: Range): { coverage: Range | null; completeUntilUtc: n
 }
 
 async function collectVertex(cfg: GoogleCfg, range: Range, ctx: CollectCtx): Promise<Snapshot> {
-  const token = await accessToken(ctx);
+  const token = await accessToken(ctx, cfg.projectId);
   const counter = newCounter();
   // 두 metric 조회 중 하나라도 실패하면 Vertex 스냅샷 전체를 갱신하지 않는다 (예외 전파)
-  const tokens = await listPoints(cfg, vertexFilter(VERTEX_TOKEN_METRIC), range, ctx, token, counter);
-  const invocations = await listPoints(cfg, vertexFilter(VERTEX_INVOCATION_METRIC), range, ctx, token, counter);
+  const tokens = await listPoints(cfg, vertexFilter(VERTEX_TOKEN_METRIC, cfg.projectId), range, ctx, token, counter);
+  const invocations = await listPoints(cfg, vertexFilter(VERTEX_INVOCATION_METRIC, cfg.projectId), range, ctx, token, counter);
   type Acc = { input: number | null; output: number | null; requests: number | null };
   const acc = new Map<string, Acc & { start: number; model: string }>();
   const entry = (start: number, model: string) => {
@@ -231,7 +298,7 @@ async function collectVertex(cfg: GoogleCfg, range: Range, ctx: CollectCtx): Pro
 }
 
 async function collectDeveloperRequests(cfg: GoogleCfg, range: Range, ctx: CollectCtx): Promise<Snapshot> {
-  const token = await accessToken(ctx);
+  const token = await accessToken(ctx, cfg.projectId);
   const points = await listPoints(cfg, developerRequestFilter(cfg.projectId), range, ctx, token, newCounter());
   const byBucket = new Map<number, number>();
   for (const p of points) byBucket.set(p.start, (byBucket.get(p.start) ?? 0) + p.value);
@@ -257,10 +324,10 @@ async function collectDeveloperRequests(cfg: GoogleCfg, range: Range, ctx: Colle
 
 async function collectDeveloperInput(cfg: GoogleCfg, range: Range, ctx: CollectCtx): Promise<Snapshot> {
   if (!cfg.developerInputMetric || !cfg.developerLimitName) throw new UpstreamError('NOT_CONFIGURED');
-  const token = await accessToken(ctx);
+  const token = await accessToken(ctx, cfg.projectId);
   const points = await listPoints(
     cfg,
-    developerInputFilter(cfg.developerInputMetric, cfg.developerLimitName),
+    developerInputFilter(cfg.developerInputMetric, cfg.developerLimitName, cfg.projectId),
     range,
     ctx,
     token,

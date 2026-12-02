@@ -10,7 +10,7 @@ import { UsagePatternCharts } from '@/components/UsagePatternCharts';
 import { EmptyState, Panel } from '@/components/ui';
 import { formatKstRange } from '@/domain/format';
 import { isProvider } from '@/domain/types';
-import { getContext } from '@/server/context';
+import { requirePageContext } from '@/server/auth/page';
 import { normalizePageFilter } from '@/server/schemas';
 import { getProviderDetail } from '@/server/usage/provider';
 
@@ -26,7 +26,7 @@ export default async function ProviderPage({ params, searchParams }: Props) {
   const { provider } = await params;
   if (!isProvider(provider)) notFound();
   const query = normalizePageFilter(await searchParams);
-  const dto = getProviderDetail(getContext(), provider, { ...query, limit: 20 });
+  const dto = await getProviderDetail(await requirePageContext(), provider, { ...query, limit: 20 });
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">

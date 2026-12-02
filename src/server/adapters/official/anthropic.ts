@@ -23,6 +23,7 @@ import {
   getJson,
   newCounter,
   parseRfc3339,
+  parseRfc3339Floor,
   rfc3339,
   type CollectCtx,
   type PageCounter,
@@ -72,11 +73,13 @@ async function fetchChunk(
   chunk: Range,
   ctx: CollectCtx,
   counter: PageCounter,
-): Promise<{ items: Item[]; refreshed: number | null }> {
+): Promise<{ items: Item[]; refreshed: number | null; explicitNull: boolean; dataWithNull: boolean }> {
   for (let restart = 0; ; restart++) {
     try {
       const items: Item[] = [];
       let refreshed: number | null = null;
+      let explicitNull = false;
+      let dataWithNull = false;
       const seen = new Set<string>();
       let page: string | null = null;
       do {
@@ -88,12 +91,16 @@ async function fetchChunk(
         url.searchParams.set('limit', '1000');
         if (page) url.searchParams.set('page', page);
         const body = asObject(await getJson(ctx, counter, url, headers(cfg), classifyAnthropic));
-        if (body.data_refreshed_at !== undefined && body.data_refreshed_at !== null) {
-          const r = parseRfc3339(body.data_refreshed_at);
+        const data = asArray(body.data);
+        if (body.data_refreshed_at === null) {
+          // 명시적 null: 집계본 없음/활동 0건 과거 구간일 수 있음 (SPEC_V2 2.8)
+          explicitNull = true;
+          if (data.length > 0) dataWithNull = true;
+        } else if (body.data_refreshed_at !== undefined) {
+          const r = parseRfc3339Floor(body.data_refreshed_at); // ms 는 초 단위로 내림
           if (r === null) throw new UpstreamError('UPSTREAM_SCHEMA');
           refreshed = refreshed === null ? r : Math.min(refreshed, r); // 모든 페이지 중 가장 이른 값
         }
-        const data = asArray(body.data);
         countRows(counter, data.length);
         for (const raw of data) {
           const d = asObject(raw);
@@ -107,7 +114,7 @@ async function fetchChunk(
         page = nextPageOf(body);
         if (page) assertFreshCursor(seen, page);
       } while (page);
-      return { items, refreshed };
+      return { items, refreshed, explicitNull, dataWithNull };
     } catch (e) {
       if (e instanceof UpstreamError && e.cursorExpired && restart === 0) continue;
       if (e instanceof UpstreamError && e.cursorExpired) throw new UpstreamError('UPSTREAM_SCHEMA'); // 재시작 후에도 실패 → 전체 폐기
@@ -126,8 +133,12 @@ async function collect(cfg: Cfg, stream: OfficialStream, range: Range, ctx: Coll
   const counter = newCounter();
   const rows = new SnapshotRows();
   let refreshed: number | null = null;
+  let explicitNull = false;
   for (const chunk of chunkRange(range.startUtc, range.endUtc, 7 * DAY_SEC)) {
     const res = await fetchChunk(cfg, kind, chunk, ctx, counter);
+    // (a) 행이 있는데 refresh 가 null 이면 집계 미준비 → 기존 데이터 보존
+    if (res.dataWithNull) throw new UpstreamError('UPSTREAM_DATA_NOT_READY');
+    explicitNull ||= res.explicitNull;
     if (res.refreshed !== null) refreshed = refreshed === null ? res.refreshed : Math.min(refreshed, res.refreshed);
     for (const it of res.items) {
       if (kind === 'usage') {
@@ -186,15 +197,21 @@ async function collect(cfg: Cfg, stream: OfficialStream, range: Range, ctx: Coll
       }
     }
   }
+  // (b) 전체 범위에서 유효한 refresh 가 하나도 없이 명시적 null 만 관측 → 빈 스냅샷으로 지우지 않음
+  if (explicitNull && refreshed === null) throw new UpstreamError('UPSTREAM_DATA_NOT_READY');
   const queryEnd = range.endUtc;
   const asOf = floorToHour(Math.min(queryEnd, refreshed ?? queryEnd - HOUR_SEC));
   const complete = floorToHour(Math.min(queryEnd, refreshed ?? queryEnd) - DAY_SEC);
+  // 일부 과거 빈 chunk 만 null 이면 0행으로 허용하되, 확인된 유효 watermark 까지만 기존 행 교체
+  const replaceRange = explicitNull && refreshed !== null ? { startUtc: range.startUtc, endUtc: Math.min(queryEnd, floorToHour(refreshed)) } : undefined;
+  const allRows = rows.rows();
   return {
-    rows: rows.rows(),
+    rows: replaceRange ? allRows.filter((r) => r.bucketStartUtc < replaceRange.endUtc) : allRows,
     range,
     coverage: asOf > range.startUtc ? { startUtc: range.startUtc, endUtc: asOf } : null,
     upstreamWatermarkUtc: refreshed,
     completeUntilUtc: complete,
+    ...(replaceRange ? { replaceRange } : {}),
   };
 }
 

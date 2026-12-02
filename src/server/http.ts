@@ -1,66 +1,71 @@
 import 'server-only';
 
 import type { ApiFailure, ApiSuccess } from '@/domain/types';
+import { guardRequest } from './auth/guard';
+import { getContext, type AppContext } from './context';
 import { AppError, toAppError, toPublic } from './errors';
-import { assertLoopbackHost, assertSameOriginMutation } from './security';
 
 export const MAX_BODY_BYTES = 32 * 1024;
 
-const BASE_HEADERS = {
+/** 성공·오류 모두 private, no-store (SPEC_V2 2.3) */
+export const BASE_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'no-store',
+  'Cache-Control': 'private, no-store',
   'X-Content-Type-Options': 'nosniff',
 } as const;
 
-export function jsonOk<T>(data: T, status = 200): Response {
+export function jsonOk<T>(data: T, status = 200, extraHeaders: Record<string, string> = {}): Response {
   const body: ApiSuccess<T> = { ok: true, data };
-  return new Response(JSON.stringify(body), { status, headers: BASE_HEADERS });
+  return new Response(JSON.stringify(body), { status, headers: { ...BASE_HEADERS, ...extraHeaders } });
 }
 
-export function jsonError(e: unknown): Response {
+export function jsonError(e: unknown, extraHeaders: Record<string, string> = {}): Response {
   const err = toAppError(e);
   if (err.code === 'INTERNAL' && !(e instanceof AppError)) {
     // 원문 메시지·스택은 공개하지 않고 서버 로그에도 이름만 남긴다.
     console.error(`[api] internal error: ${(e as { name?: string } | null)?.name ?? 'unknown'}`);
   }
   const body: ApiFailure = { ok: false, error: toPublic(err) };
-  const headers: Record<string, string> = { ...BASE_HEADERS };
+  const headers: Record<string, string> = { ...BASE_HEADERS, ...extraHeaders };
   if (err.retryAfterSec) headers['Retry-After'] = String(err.retryAfterSec);
   return new Response(JSON.stringify(body), { status: err.status, headers });
 }
 
-/** GET 핸들러 래퍼: loopback Host 검증 + 오류 매핑 */
-export async function handleGet(req: Request, fn: () => Promise<unknown> | unknown): Promise<Response> {
+/** 보호 GET 핸들러: 모드별 Host·세션 검증 + 오류 매핑 */
+export async function handleGet(req: Request, fn: (ctx: AppContext) => Promise<unknown> | unknown): Promise<Response> {
   try {
-    assertLoopbackHost(req);
-    return jsonOk(await fn());
+    const ctx = await getContext();
+    await guardRequest(ctx, req, { mutation: false });
+    return jsonOk(await fn(ctx));
   } catch (e) {
     return jsonError(e);
   }
 }
 
-/** unsafe method 래퍼: loopback Host + Origin 일치 + JSON body 파싱 + 오류 매핑 */
+/** 보호 unsafe method 핸들러: 모드별 Host/Origin·세션 검증 + JSON body 파싱 + 오류 매핑 */
 export async function handleMutation(
   req: Request,
-  fn: (body: Record<string, unknown>, req: Request) => Promise<unknown> | unknown,
+  fn: (ctx: AppContext, body: Record<string, unknown>, req: Request) => Promise<unknown> | unknown,
 ): Promise<Response> {
   try {
-    assertSameOriginMutation(req);
+    const ctx = await getContext();
+    await guardRequest(ctx, req, { mutation: true });
     const body = await readJsonObject(req);
-    return jsonOk(await fn(body, req));
+    return jsonOk(await fn(ctx, body, req));
   } catch (e) {
     return jsonError(e);
   }
 }
 
-/** JSON 객체 body 를 32 KiB 상한으로 읽는다. */
-export async function readJsonObject(req: Request): Promise<Record<string, unknown>> {
+/** JSON 객체 body 를 상한(기본 32 KiB)으로 읽는다. */
+export async function readJsonObject(req: Request, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const type = (req.headers.get('content-type') ?? '').toLowerCase();
   const mime = type.split(';')[0]?.trim();
   if (mime !== 'application/json') throw new AppError('UNSUPPORTED_MEDIA_TYPE');
+  if (req.headers.get('content-encoding')) throw new AppError('UNSUPPORTED_MEDIA_TYPE'); // gzip 요청 미지원
   const declared = req.headers.get('content-length');
-  if (declared !== null && Number(declared) > MAX_BODY_BYTES) throw new AppError('PAYLOAD_TOO_LARGE');
-  const buf = await readLimited(req, MAX_BODY_BYTES);
+  if (declared !== null && Number(declared) > maxBytes) throw new AppError('PAYLOAD_TOO_LARGE');
+  const buf = await readLimited(req, maxBytes);
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));

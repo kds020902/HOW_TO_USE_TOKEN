@@ -119,6 +119,13 @@ function coversWindow(s: StreamState, window: Range, end: number): boolean {
   return true;
 }
 
+/** 확인된 coverage 가 선택 구간 [window.start, end) 와 겹치는 스트림만 (SPEC_V2 2.8: 겹치지 않으면 null) */
+function overlapping(streams: readonly StreamState[], window: Range, end: number): StreamState[] {
+  return streams.filter(
+    (s) => (s.coverageStartUtc === null || s.coverageStartUtc < end) && (s.asOfUtc === null || s.asOfUtc > window.startUtc || s.coverageStartUtc === null),
+  );
+}
+
 function tokenStreams(streams: readonly StreamState[]): StreamState[] {
   return streams.filter((s) => s.enabled && s.provides.tokens);
 }
@@ -144,15 +151,17 @@ export function tokenValue(
   const usable = relevant.filter(isUsable);
   if (usable.length === 0) return { value: null, coverage: 'unavailable', asOfUtc: null };
   const end = readEnd(window, nowMs);
-  const inRange = usageRowsInRange(rowsOfStreams(rows, usable), window.startUtc, end).filter(
+  const live = overlapping(usable, window, end);
+  if (live.length === 0) return { value: null, coverage: 'unavailable', asOfUtc: minAsOf(usable, nowMs) };
+  const inRange = usageRowsInRange(rowsOfStreams(rows, live), window.startUtc, end).filter(
     (r) => r.tokensTotal !== null,
   );
   const value = sumSafe(inRange.map((r) => r.tokensTotal as number));
   const complete =
-    usable.length === relevant.length &&
-    usable.every((s) => !s.inputOnly && coversWindow(s, window, end)) &&
+    live.length === relevant.length &&
+    live.every((s) => !s.inputOnly && coversWindow(s, window, end)) &&
     inRange.every((r) => r.tokenCoverage === 'full');
-  return { value, coverage: complete ? 'complete' : 'partial', asOfUtc: minAsOf(usable, nowMs) };
+  return { value, coverage: complete ? 'complete' : 'partial', asOfUtc: minAsOf(live, nowMs) };
 }
 
 /** 요청 수 Value */
@@ -166,14 +175,16 @@ export function requestValue(
   const usable = relevant.filter(isUsable);
   if (usable.length === 0) return { value: null, coverage: 'unavailable', asOfUtc: null };
   const end = readEnd(window, nowMs);
-  const inRange = usageRowsInRange(rowsOfStreams(rows, usable), window.startUtc, end).filter(
+  const live = overlapping(usable, window, end);
+  if (live.length === 0) return { value: null, coverage: 'unavailable', asOfUtc: minAsOf(usable, nowMs) };
+  const inRange = usageRowsInRange(rowsOfStreams(rows, live), window.startUtc, end).filter(
     (r) => r.requestCount !== null,
   );
-  const complete = usable.length === relevant.length && usable.every((s) => coversWindow(s, window, end));
+  const complete = live.length === relevant.length && live.every((s) => coversWindow(s, window, end));
   return {
     value: sumSafe(inRange.map((r) => r.requestCount as number)),
     coverage: complete ? 'complete' : 'partial',
-    asOfUtc: minAsOf(usable, nowMs),
+    asOfUtc: minAsOf(live, nowMs),
   };
 }
 
@@ -215,6 +226,8 @@ export function costValue(
   if (usable.length === 0)
     return { costUsd: null, coverage: 'unavailable', asOfUtc: null, basis: null, coveredProviders: [] };
   const end = readEnd(window, nowMs);
+  if (overlapping(usable, window, end).length === 0)
+    return { costUsd: null, coverage: 'unavailable', asOfUtc: minAsOf(usable, nowMs), basis: null, coveredProviders: [] };
   const micros = costMicrosIn(rows, usable, window, end);
   const complete = usable.length === relevant.length && usable.every((s) => coversWindow(s, window, end));
   const basis: CostBasis = demo

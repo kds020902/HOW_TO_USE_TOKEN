@@ -6,10 +6,10 @@ import { PROVIDER_LABELS, PROVIDERS } from '@/domain/types';
 import { Badge, Panel } from '../ui';
 import { MutationMessage, useMutation } from './useMutation';
 
-const TOOL: Record<Provider, string> = { claude: 'Claude Code', gpt: 'Codex CLI', gemini: 'Gemini CLI' };
+const TOOL: Record<Provider, string> = { claude: 'Claude Code', gpt: 'Codex CLI', gemini: 'Gemini CLI · Antigravity' };
 
 /** 로컬 CLI 로그 root: 자동 감지(빈 값) 또는 사용자 절대경로. 전체 경로는 이 화면에서만 표시한다. */
-export function LogRootsForm({ localRoots }: { localRoots: SettingsDto['localRoots'] }) {
+export function LogRootsForm({ localRoots }: { localRoots: NonNullable<SettingsDto['localRoots']> }) {
   const { state, mutate } = useMutation<SettingsDto>();
   const [values, setValues] = useState<Record<Provider, string>>(
     () => Object.fromEntries(PROVIDERS.map((p) => [p, localRoots[p].configured ?? ''])) as Record<Provider, string>,

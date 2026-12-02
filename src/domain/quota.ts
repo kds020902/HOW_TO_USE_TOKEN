@@ -98,9 +98,10 @@ export function buildBurn(input: BurnInput): Burn {
   if (input.observation === null) return { ...base, status: 'insufficient_data' };
   const { asOfUtc } = input.observation;
   const elapsed = asOfUtc - input.window.startUtc;
-  if (elapsed < MIN_BURN_ELAPSED_SEC) return { ...base, status: 'insufficient_data', asOfUtc };
   const used = input.observation.used < 0n ? 0n : input.observation.used;
   const L = input.limit;
+  // 유효 관측이 이미 주 목표를 초과했으면 즉시 초과 (예측값 자체는 6시간 이후부터)
+  if (elapsed < MIN_BURN_ELAPSED_SEC) return { ...base, status: used > L ? 'exceeded' : 'insufficient_data', asOfUtc };
   const E = BigInt(elapsed);
   let perDay: number | string;
   let projected: number | string;

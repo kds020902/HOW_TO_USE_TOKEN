@@ -118,7 +118,7 @@ describe('OpenAI costs (1d)', () => {
 
 describe('OpenAI 동기화와 대시보드', () => {
   it('usage 와 비용 키가 충돌하지 않고, 일 비용은 KST 추정 배지·USD burn 은 자료 부족', async () => {
-    const ctx = makeContext({ nowMs: ms('2026-11-27T05:30:00Z'), env: { OPENAI_ADMIN_KEY: KEY, OPENAI_ACCOUNT_ALIAS: 'team-a' } });
+    const ctx = await makeContext({ nowMs: ms('2026-11-27T05:30:00Z'), env: { OPENAI_ADMIN_KEY: KEY, OPENAI_ACCOUNT_ALIAS: 'team-a' } });
     try {
       const day = utc('2026-11-26T00:00:00Z');
       const calls: string[] = [];
@@ -144,14 +144,12 @@ describe('OpenAI 동기화와 대시보드', () => {
         ['openai_costs', 'ready'],
       ]);
       // usage/cost 행이 같은 시각에 공존
-      const rows = ctx.db.prepare("SELECT stream, metric, bucket_start_utc FROM usage_buckets WHERE bucket_start_utc = ?").all(day);
+      const rows = (await ctx.db.all("SELECT stream, metric, bucket_start_utc FROM usage_buckets WHERE bucket_start_utc = ?", [day]));
       expect(rows).toEqual(expect.arrayContaining([
         { stream: 'openai_completions', metric: 'usage', bucket_start_utc: day },
         { stream: 'openai_costs', metric: 'cost', bucket_start_utc: day },
       ]));
-      ctx.db
-        .prepare("INSERT INTO quota_configs VALUES ('gpt','official_api','week','usd',100000000,0)")
-        .run();
+      (await ctx.db.run("INSERT INTO quota_configs VALUES ('gpt','official_api','week','usd',100000000,0)"));
       const r = await getUsageRoute(new Request('http://127.0.0.1:3000/api/usage?period=last7&source=official_api', { headers: { host: '127.0.0.1:3000' } }));
       const body = (await r.json()) as ApiResponse<DashboardDto>;
       if (!body.ok) throw new Error('expected ok');

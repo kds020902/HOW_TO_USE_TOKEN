@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { codexParser } from '@/server/adapters/local/codex';
 import { asAsync } from '@/server/adapters/local/jsonl';
-import { makeContext, ms } from '../../fixtures/factory';
+import { makeContext, type TestContext, ms } from '../../fixtures/factory';
 import {
   appendLog,
   codexMessage,
@@ -20,11 +20,11 @@ import {
 } from '../../fixtures/local-logs';
 
 const NOW = ms('2026-11-30T03:00:00Z');
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 let root: string;
 
-beforeEach(() => {
-  ctx = makeContext({ nowMs: NOW });
+beforeEach(async () => {
+  ctx = await makeContext({ nowMs: NOW });
   root = path.join(ctx.homeDir, '.codex');
 });
 afterEach(() => ctx.cleanup());
@@ -121,22 +121,22 @@ describe('Codex CLI rollout', () => {
   it('세션 복제(복사본)·이름 변경·경로가 바뀐 복사본은 한 번만 기록', async () => {
     const a = writeLog(root, `sessions/2026/11/30/rollout-${SID}.jsonl`, baseRollout());
     await syncOnce(ctx, 'gpt');
-    expect(totalTokens(ctx, 'gpt')).toBe(190);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(190);
     // 1) 다른 날짜 폴더로 복사 (원본 존재) → 기존 소유 경로만 읽음
     const b = writeLog(root, `sessions/2026/12/01/rollout-copy-${SID}.jsonl`, fs.readFileSync(a));
     const r1 = await syncOnce(ctx, 'gpt');
     expect(r1.writtenRows).toBe(0);
-    expect(totalTokens(ctx, 'gpt')).toBe(190);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(190);
     // 2) 원본 삭제(이름 변경) → prefix 가 같으므로 소유권 이동 후 append
     fs.rmSync(a);
     const r2 = await syncOnce(ctx, 'gpt');
     expect(r2.state).toBe('ready');
-    expect(totalTokens(ctx, 'gpt')).toBe(190);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(190);
     appendLog(b, lines(codexTokens(t(20), { input: 150, cached: 50, output: 70, reasoning: 20 })));
     const r3 = await syncOnce(ctx, 'gpt');
     expect(r3.writtenRows).toBe(1);
-    expect(totalTokens(ctx, 'gpt')).toBe(220);
-    expect(localRows(ctx, 'gpt')).toHaveLength(4);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(220);
+    expect((await localRows(ctx, 'gpt'))).toHaveLength(4);
     // 3) 소유 경로가 사라진 뒤 prefix 가 다른 동일 세션 복사본 → 기존 이력 보존 + 충돌 표시
     const c = writeLog(
       root,
@@ -147,21 +147,21 @@ describe('Codex CLI rollout', () => {
     const r4 = await syncOnce(ctx, 'gpt');
     expect(r4.state).toBe('partial');
     expect(r4.error?.code).toBe('DUPLICATE_EVENT_CONFLICT');
-    expect(totalTokens(ctx, 'gpt')).toBe(220);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(220);
     expect(fs.existsSync(c)).toBe(true);
   });
 
   it('정상 same-session rewrite 는 새 결과로 교체, malformed rewrite 는 기존 데이터 보존', async () => {
     const a = writeLog(root, `sessions/2026/11/30/rollout-${SID}.jsonl`, baseRollout());
     await syncOnce(ctx, 'gpt');
-    const before = localRows(ctx, 'gpt');
+    const before = (await localRows(ctx, 'gpt'));
     expect(before.map((r) => r.tokens_total)).toEqual([100, 60, 30]);
 
     // malformed rewrite (손상 줄 포함) → 기존 세션 행·checkpoint 유지
     fs.writeFileSync(a, lines(codexMeta(SID, t(0)), codexTokens(t(4), V1), '{"bad": ', codexTokens(t(8), V4)));
     const bad = await syncOnce(ctx, 'gpt');
     expect(bad.state).toBe('partial');
-    expect(localRows(ctx, 'gpt')).toEqual(before);
+    expect((await localRows(ctx, 'gpt'))).toEqual(before);
 
     // 정상 rewrite (같은 세션, 다른 누적) → 세션 행 전체 교체
     fs.writeFileSync(
@@ -170,7 +170,7 @@ describe('Codex CLI rollout', () => {
     );
     const ok = await syncOnce(ctx, 'gpt');
     expect(ok.writtenRows).toBe(2);
-    expect(localRows(ctx, 'gpt').map((r) => r.tokens_total)).toEqual([50, 30]);
-    expect(totalTokens(ctx, 'gpt')).toBe(80);
+    expect((await localRows(ctx, 'gpt')).map((r) => r.tokens_total)).toEqual([50, 30]);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(80);
   });
 });

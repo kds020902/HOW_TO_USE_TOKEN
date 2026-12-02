@@ -2,9 +2,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Provider } from '@/domain/types';
+import type { LocalStream, Provider } from '@/domain/types';
 import type { AppContext } from '@/server/context';
-import { syncLocalProvider, type LocalSyncOptions } from '@/server/sync/local';
+import { syncLocalStream, type LocalSyncOptions } from '@/server/sync/local';
 
 // --- Claude Code ------------------------------------------------------------
 
@@ -116,8 +116,12 @@ export function appendLog(full: string, content: string | Buffer): void {
 
 export const lines = (...ls: string[]): string => ls.map((l) => `${l}\n`).join('');
 
-export async function syncOnce(ctx: AppContext, provider: Provider, opts: LocalSyncOptions = {}) {
-  return syncLocalProvider(ctx, provider, { remaining: opts.limits?.budgetBytes ?? 512 * 1024 * 1024 }, opts);
+const DEFAULT_STREAM: Record<Provider, LocalStream> = { claude: 'claude_transcript', gpt: 'codex_rollout', gemini: 'gemini_chat' };
+
+/** 제공사 이름이면 기본 스트림(Gemini 는 gemini_chat), 스트림 이름이면 그 스트림을 동기화 */
+export async function syncOnce(ctx: AppContext, target: Provider | LocalStream, opts: LocalSyncOptions = {}) {
+  const stream = (target in DEFAULT_STREAM ? DEFAULT_STREAM[target as Provider] : target) as LocalStream;
+  return syncLocalStream(ctx, stream, { remaining: opts.limits?.budgetBytes ?? 512 * 1024 * 1024 }, opts);
 }
 
 export type DbLocalRow = {
@@ -137,14 +141,13 @@ export type DbLocalRow = {
   event_version: string | null;
 };
 
-export function localRows(ctx: AppContext, provider: Provider): DbLocalRow[] {
-  return ctx.db
-    .prepare(
-      "SELECT * FROM usage_buckets WHERE provider = ? AND source = 'local_cli' ORDER BY bucket_start_utc, tokens_total, id",
-    )
-    .all(provider) as DbLocalRow[];
+export async function localRows(ctx: AppContext, provider: Provider, stream?: LocalStream): Promise<DbLocalRow[]> {
+  return (await ctx.db.all(
+    `SELECT * FROM usage_buckets WHERE provider = ? AND source = 'local_cli' ${stream ? 'AND stream = ?' : ''} ORDER BY bucket_start_utc, tokens_total, id`,
+    stream ? [provider, stream] : [provider],
+  )) as unknown as DbLocalRow[];
 }
 
-export function totalTokens(ctx: AppContext, provider: Provider): number {
-  return localRows(ctx, provider).reduce((a, r) => a + (r.tokens_total ?? 0), 0);
+export async function totalTokens(ctx: AppContext, provider: Provider, stream?: LocalStream): Promise<number> {
+  return (await localRows(ctx, provider, stream)).reduce((a, r) => a + (r.tokens_total ?? 0), 0);
 }

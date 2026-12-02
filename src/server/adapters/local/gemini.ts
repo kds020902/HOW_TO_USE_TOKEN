@@ -114,7 +114,7 @@ export const geminiParser: LocalParser = {
   provider: 'gemini',
   stream: STREAM,
   parserVersion: GEMINI_PARSER_VERSION,
-  topDir: 'tmp',
+  discoveryRoots: [['tmp']],
   matches(segments) {
     // tmp/{project}/chats/session-*.json(l) 및 tmp/{project}/chats/agents/**/session-*.json(l)
     if (segments.length < 4 || segments[0] !== 'tmp' || segments[2] !== 'chats') return null;

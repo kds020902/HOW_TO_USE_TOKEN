@@ -16,6 +16,11 @@ export const ERROR_MESSAGES: Record<ErrorCode, string> = {
   DB_BUSY: '데이터베이스가 사용 중입니다. 잠시 후 다시 시도하세요.',
   DATA_RANGE_EXCEEDED: '집계 값이 안전한 숫자 범위를 초과했습니다.',
   INTERNAL: '내부 오류가 발생했습니다.',
+  UNAUTHORIZED: '인증이 필요하거나 인증 정보가 올바르지 않습니다.',
+  LOGIN_RATE_LIMITED: '로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요.',
+  MODE_UNSUPPORTED: '현재 배포 모드에서는 지원하지 않는 요청입니다.',
+  SERVICE_UNAVAILABLE: '서비스를 일시적으로 사용할 수 없습니다.',
+  UPSTREAM_DATA_NOT_READY: '제공사 집계 데이터가 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요.',
   NOT_CONFIGURED: '자격증명 또는 설정이 필요합니다.',
   INVALID_CREDENTIALS: '자격증명이 올바르지 않습니다.',
   PERMISSION_DENIED: '권한이 부족합니다.',
@@ -48,9 +53,16 @@ const HTTP_STATUS: Partial<Record<ErrorCode, number>> = {
   DB_BUSY: 503,
   DATA_RANGE_EXCEEDED: 500,
   INTERNAL: 500,
+  UNAUTHORIZED: 401,
+  LOGIN_RATE_LIMITED: 429,
+  MODE_UNSUPPORTED: 400,
+  SERVICE_UNAVAILABLE: 503,
 };
 
 const RETRYABLE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
+  'SERVICE_UNAVAILABLE',
+  'UPSTREAM_DATA_NOT_READY',
+  'LOGIN_RATE_LIMITED',
   'RATE_LIMITED',
   'UPSTREAM_TIMEOUT',
   'UPSTREAM_UNAVAILABLE',
@@ -91,9 +103,20 @@ export function publicError(
   return e;
 }
 
+function errCode(e: unknown): string {
+  const c = (e as { code?: unknown } | null)?.code;
+  return typeof c === 'string' ? c : '';
+}
+
 function isSqliteBusy(e: unknown): boolean {
-  const code = (e as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED'));
+  const code = errCode(e);
+  return code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED');
+}
+
+/** 원격 libSQL 연결·서버 오류 (URL·토큰·SQL 은 노출하지 않음) */
+function isDbUnavailable(e: unknown): boolean {
+  const code = errCode(e);
+  return /^(HRANA_|SERVER_ERROR|HTTP_|WEBSOCKETS_|STREAM_|CONNECTION_)/.test(code) || code === 'SQLITE_CANTOPEN';
 }
 
 /** 알 수 없는 예외를 공개 가능한 AppError 로 변환한다. 원문은 노출하지 않는다. */
@@ -103,6 +126,7 @@ export function toAppError(e: unknown): AppError {
   if (e instanceof RangeExceededError) return new AppError('DATA_RANGE_EXCEEDED');
   if (e instanceof DataIntegrityError) return new AppError('INTERNAL');
   if (isSqliteBusy(e)) return new AppError('DB_BUSY');
+  if (isDbUnavailable(e)) return new AppError('SERVICE_UNAVAILABLE');
   return new AppError('INTERNAL');
 }
 

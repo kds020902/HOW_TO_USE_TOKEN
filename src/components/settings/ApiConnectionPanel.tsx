@@ -18,12 +18,16 @@ export function ApiConnectionPanel({
   sourceStatuses,
   probeStatuses,
   demoEnabled,
+  deploymentMode = 'local',
 }: {
   officialConfigured: Record<Provider, boolean>;
   sourceStatuses: SourceStatus[];
   probeStatuses: SourceStatus[];
   demoEnabled: boolean;
+  deploymentMode?: 'local' | 'cloud';
 }) {
+  const cloud = deploymentMode === 'cloud';
+  const blocked = demoEnabled && !cloud;
   const { state, mutate } = useMutation<{ statuses: SourceStatus[] }>();
   const [tested, setTested] = useState<SourceStatus[] | null>(null);
 
@@ -79,11 +83,11 @@ export function ApiConnectionPanel({
               </tbody>
             </table>
             <div className="mt-2 flex gap-2">
-              {(['official_api', 'local_cli'] as const).map((src) => (
+              {(cloud ? (['official_api'] as const) : (['official_api', 'local_cli'] as const)).map((src) => (
                 <button
                   key={src}
                   type="button"
-                  disabled={demoEnabled || state.status === 'pending'}
+                  disabled={blocked || state.status === 'pending'}
                   onClick={() => void test(p, src)}
                   className="rounded-md border border-slate-300 px-2 py-1 text-xs disabled:opacity-40"
                 >

@@ -92,7 +92,7 @@ export const claudeParser: LocalParser = {
   provider: 'claude',
   stream: STREAM,
   parserVersion: CLAUDE_PARSER_VERSION,
-  topDir: 'projects',
+  discoveryRoots: [['projects']],
   matches(segments) {
     // projects/**/*.jsonl (subagents 포함)
     return segments.length >= 2 && segments[0] === 'projects' && /\.jsonl$/i.test(segments[segments.length - 1] ?? '')

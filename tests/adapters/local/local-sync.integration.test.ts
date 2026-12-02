@@ -6,7 +6,7 @@ import { fileItemKey } from '@/server/adapters/local/scanner';
 import { applySettingsPatch, getCheckpoint } from '@/server/db/repository';
 import { localScopeKey } from '@/server/env';
 import { runSync } from '@/server/sync/run';
-import { makeContext, ms, tempDir, removeDir } from '../../fixtures/factory';
+import { makeContext, type TestContext, ms, tempDir, removeDir } from '../../fixtures/factory';
 import {
   appendLog,
   claudeLine,
@@ -20,11 +20,11 @@ import {
 } from '../../fixtures/local-logs';
 
 const NOW = ms('2026-11-30T03:00:00Z');
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 let claudeRoot: string;
 
-beforeEach(() => {
-  ctx = makeContext({ nowMs: NOW });
+beforeEach(async () => {
+  ctx = await makeContext({ nowMs: NOW });
   claudeRoot = path.join(ctx.homeDir, '.claude');
 });
 afterEach(() => {
@@ -47,20 +47,20 @@ function fileCheckpoint(realPath: string) {
   });
 }
 
-function sum(): number {
-  return totalTokens(ctx, 'claude');
+async function sum(): Promise<number> {
+  return (await totalTokens(ctx, 'claude'));
 }
 
 describe('로컬 동기화: 멱등성·프레이밍·증분', () => {
   it('같은 파일을 연속 2회 동기화해도 행/합계 동일', async () => {
     writeLog(claudeRoot, 'projects/a/s.jsonl', lines(msg('m1', 1, 5), msg('m2', 2, 6)));
     const first = await syncOnce(ctx, 'claude');
-    const rows = localRows(ctx, 'claude');
+    const rows = (await localRows(ctx, 'claude'));
     const second = await syncOnce(ctx, 'claude');
     expect(first.writtenRows).toBe(2);
     expect(second.writtenRows).toBe(0);
-    expect(localRows(ctx, 'claude')).toEqual(rows);
-    expect(sum()).toBe(31);
+    expect((await localRows(ctx, 'claude'))).toEqual(rows);
+    expect(await sum()).toBe(31);
   });
 
   it('UTF-8 멀티바이트·BOM·CRLF·불완전 tail 은 마지막 LF 이후부터 재개', async () => {
@@ -71,15 +71,15 @@ describe('로컬 동기화: 멱등성·프레이밍·증분', () => {
     const f = writeLog(claudeRoot, 'projects/a/s.jsonl', Buffer.concat([head, tailPart]));
     const r1 = await syncOnce(ctx, 'claude');
     expect(r1.writtenRows).toBe(1);
-    expect(fileCheckpoint(f)?.offsetBytes).toBe(head.length); // 커밋한 마지막 LF 직후
-    expect(JSON.parse(fileCheckpoint(f)?.stateJson ?? '{}').warningCounts.FILE_PENDING_TAIL).toBe(1);
+    expect((await fileCheckpoint(f))?.offsetBytes).toBe(head.length); // 커밋한 마지막 LF 직후
+    expect(JSON.parse((await fileCheckpoint(f))?.stateJson ?? '{}').warningCounts.FILE_PENDING_TAIL).toBe(1);
     expect(r1.state).toBe('ready'); // 기록 중인 tail 은 부분 수집이 아님
     appendLog(f, Buffer.from(`${l2.slice(40)}\r\n`, 'utf8'));
     const seen: { mode: string; startOffset: number }[] = [];
     const r2 = await syncOnce(ctx, 'claude', { onParse: (i) => seen.push(i) });
     expect(seen).toEqual([{ provider: 'claude', itemKey: expect.any(String), mode: 'append', startOffset: head.length }]);
     expect(r2.writtenRows).toBe(1);
-    expect(sum()).toBe(15 + 17);
+    expect(await sum()).toBe(15 + 17);
   });
 
   it('잘못된 UTF-8 줄은 손상 레코드로 건너뛰고 나머지는 수집', async () => {
@@ -114,13 +114,13 @@ describe('로컬 동기화: 멱등성·프레이밍·증분', () => {
     await syncOnce(ctx, 'claude', watch);
 
     // parser version 변경
-    ctx.db.prepare("UPDATE sync_checkpoints SET parser_version = 99 WHERE offset_bytes IS NOT NULL AND provider = 'claude'").run();
+    (await ctx.db.run("UPDATE sync_checkpoints SET parser_version = 99 WHERE offset_bytes IS NOT NULL AND provider = 'claude'"));
     appendLog(f, lines(msg('m4', 4, 1)));
     await syncOnce(ctx, 'claude', watch);
 
     expect(modes).toEqual(['append', 'replay', 'replay', 'replay', 'replay']);
     // 랭크 병합: m1 은 output 9 버전, m2·m3·m4 유지 (삭제된 줄의 이력도 보존)
-    expect(localRows(ctx, 'claude').map((r) => r.output_unclassified)).toEqual([9, 6, 1, 1]);
+    expect((await localRows(ctx, 'claude')).map((r) => r.output_unclassified)).toEqual([9, 6, 1, 1]);
   });
 });
 
@@ -152,7 +152,7 @@ describe('로컬 동기화: 경로 안전', () => {
       }
       const r = await syncOnce(ctx, 'claude');
       expect(r.writtenRows).toBe(1);
-      expect(sum()).toBe(15);
+      expect(await sum()).toBe(15);
       void fileLinkCreated;
     } finally {
       removeDir(outside);
@@ -175,11 +175,11 @@ describe('로컬 동기화: 실패 격리·rollback·상한', () => {
     expect(claude?.state).toBe('partial');
     expect(codex).toMatchObject({ state: 'ready', writtenRows: 1 });
     expect(res.status).toBe('partial');
-    expect(totalTokens(ctx, 'gpt')).toBe(100);
-    expect(localRows(ctx, 'claude')).toHaveLength(0);
+    expect((await totalTokens(ctx, 'gpt'))).toBe(100);
+    expect((await localRows(ctx, 'claude'))).toHaveLength(0);
     // 다음 sync 에서 정상 수집 (체크포인트가 전진하지 않았으므로)
     await syncOnce(ctx, 'claude');
-    expect(sum()).toBe(15);
+    expect(await sum()).toBe(15);
   });
 
   it('commit 직전 의도적 실패 시 offset 과 데이터가 함께 rollback', async () => {
@@ -190,11 +190,11 @@ describe('로컬 동기화: 실패 격리·rollback·상한', () => {
       },
     });
     expect(r.state).toBe('partial');
-    expect(localRows(ctx, 'claude')).toHaveLength(0);
-    expect(fileCheckpoint(f)).toBeNull();
+    expect((await localRows(ctx, 'claude'))).toHaveLength(0);
+    expect((await fileCheckpoint(f))).toBeNull();
     const ok = await syncOnce(ctx, 'claude');
     expect(ok.writtenRows).toBe(1);
-    expect(fileCheckpoint(f)?.offsetBytes).toBe(fs.statSync(f).size);
+    expect((await fileCheckpoint(f))?.offsetBytes).toBe(fs.statSync(f).size);
   });
 
   it('root 없음은 LOG_ROOT_MISSING, 이전 성공이 있으면 stale 로 기존 행 보존', async () => {
@@ -207,7 +207,7 @@ describe('로컬 동기화: 실패 격리·rollback·상한', () => {
     removeDir(custom);
     const stale = await syncOnce(ctx, 'claude');
     expect(stale.state).toBe('stale');
-    expect(sum()).toBe(15);
+    expect(await sum()).toBe(15);
   });
 
   it('권한 없음은 LOG_ACCESS_DENIED', async () => {
@@ -228,7 +228,7 @@ describe('로컬 동기화: 실패 격리·rollback·상한', () => {
     expect(r1).toMatchObject({ state: 'partial', writtenRows: 2, error: { code: 'LOCAL_SCAN_LIMIT', retryable: true } });
     const r2 = await syncOnce(ctx, 'claude', { limits: { maxFiles: 2 } });
     expect(r2.writtenRows).toBe(1); // 남은 파일부터 재개
-    expect(localRows(ctx, 'claude')).toHaveLength(3);
+    expect((await localRows(ctx, 'claude'))).toHaveLength(3);
 
     // 읽기 예산: 파일 하나 크기보다 작으면 새 파일을 시작하지 않음
     writeLog(claudeRoot, 'projects/p/d.jsonl', lines(msg('m-d', 1, 5)));
@@ -237,7 +237,7 @@ describe('로컬 동기화: 실패 격리·rollback·상한', () => {
     expect(r3).toMatchObject({ state: 'partial', writtenRows: 0 });
     const r4 = await syncOnce(ctx, 'claude');
     expect(r4).toMatchObject({ state: 'ready', writtenRows: 1 });
-    expect(localRows(ctx, 'claude')).toHaveLength(4);
+    expect((await localRows(ctx, 'claude'))).toHaveLength(4);
   });
 
   it('파일 크기 상한 초과 파일은 건너뛰고 부분 수집', async () => {
@@ -245,6 +245,6 @@ describe('로컬 동기화: 실패 격리·rollback·상한', () => {
     writeLog(claudeRoot, 'projects/p/small.jsonl', '');
     const r = await syncOnce(ctx, 'claude', { limits: { maxFileBytes: 100 } });
     expect(r).toMatchObject({ state: 'partial', error: { code: 'LOCAL_SCAN_LIMIT' } });
-    expect(localRows(ctx, 'claude')).toHaveLength(0);
+    expect((await localRows(ctx, 'claude'))).toHaveLength(0);
   });
 });

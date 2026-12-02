@@ -18,7 +18,7 @@ import DashboardPage from '@/app/page';
 import ProviderPage from '@/app/providers/[provider]/page';
 import type { ApiResponse, DashboardDto, ProviderDto, SettingsDto, SourceStatus, SyncResponse } from '@/domain/types';
 import { setContextForTests } from '@/server/context';
-import { makeContext, ms } from '../fixtures/factory';
+import { makeContext, type TestContext, ms } from '../fixtures/factory';
 import { claudeLine, claudeUserLine, lines, writeLog } from '../fixtures/local-logs';
 
 const ORIGIN = 'http://127.0.0.1:3000';
@@ -27,7 +27,7 @@ const CANARY_SESSION = 'CANARY-SESSION-ID-7f3a';
 const CANARY_PROMPT = 'CANARY-PROMPT-TEXT-비밀';
 const CANARY_PROJECT = 'canary-project-dir';
 
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 let logFile: string;
 
 function get(p: string): Request {
@@ -56,8 +56,8 @@ function expectNoLeak(text: string) {
   expect(text.toLowerCase()).not.toContain(ctx.homeDir.toLowerCase());
 }
 
-beforeEach(() => {
-  ctx = makeContext({ nowMs: NOW });
+beforeEach(async () => {
+  ctx = await makeContext({ nowMs: NOW });
   setContextForTests(ctx);
   // 세 CLI 가운데 Claude Code 만 존재, 공식 키 0개
   logFile = writeLog(
@@ -179,7 +179,7 @@ describe('로컬 전용 대시보드 (키 0개, Claude Code 만 존재)', () => 
     expect(t.statuses).toMatchObject([{ stream: 'claude_transcript', state: 'ready', error: null }]);
     const missing = await data<{ statuses: SourceStatus[] }>(await testRoute(post('/api/settings/test', { provider: 'gemini', source: 'local_cli' })));
     expect(missing.statuses[0]).toMatchObject({ state: 'error', error: { code: 'LOG_ROOT_MISSING' } });
-    expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM usage_buckets').get()).toEqual({ n: 0 });
+    expect((await ctx.db.get('SELECT COUNT(*) AS n FROM usage_buckets'))).toEqual({ n: 0 });
     const s = await data<SettingsDto>(await getSettingsRoute(get('/api/settings')));
     expect(s.sourceStatuses.find((x) => x.stream === 'claude_transcript')?.state).toBe('not_synced');
     expect(s.probeStatuses.find((x) => x.stream === 'claude_transcript')?.state).toBe('ready');

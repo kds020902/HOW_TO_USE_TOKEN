@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { AggRow, StreamState } from '@/domain/aggregate';
 import type { NormalizedRow, Provider, RowSource } from '@/domain/types';
 import type { AppContext } from '@/server/context';
-import { openDatabase } from '@/server/db/connection';
+import { openDatabase, type DB, type SqlArg } from '@/server/db/connection';
 import { readEnv } from '@/server/env';
 import { sha256Json } from '@/server/hash';
 
@@ -18,21 +18,34 @@ export function tempDir(prefix = 'aud-test-'): string {
 }
 
 export function removeDir(dir: string): void {
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+/** 테스트용 DB 조회 헬퍼 (정수는 안전 범위 검사 후 number) */
+export async function dbAll(db: DB, sql: string, args: SqlArg[] = []): Promise<Record<string, unknown>[]> {
+  return db.all(sql, args);
+}
+
+export async function dbGet(db: DB, sql: string, args: SqlArg[] = []): Promise<Record<string, unknown> | undefined> {
+  return db.get(sql, args);
+}
+
+export async function dbRun(db: DB, sql: string, args: SqlArg[] = []): Promise<void> {
+  await db.run(sql, args);
 }
 
 /** 임시 파일 DB · 고정 시계 · 주입 홈 디렉터리 · 빈 환경의 테스트 컨텍스트 */
-export function makeContext(opts: { nowMs: number; env?: Record<string, string>; dir?: string }): AppContext & {
+export async function makeContext(opts: { nowMs: number; env?: Record<string, string>; dir?: string }): Promise<AppContext & {
   dir: string;
   dbFile: string;
   setNow(ms: number): void;
   cleanup(): void;
-} {
+}> {
   const dir = opts.dir ?? tempDir();
   const dbFile = path.join(dir, 'usage.db');
   const home = path.join(dir, 'home');
   fs.mkdirSync(home, { recursive: true });
-  const db = openDatabase(dbFile);
+  const db = await openDatabase(`file:${dbFile}`);
   let now = opts.nowMs;
   return {
     db,
@@ -46,7 +59,7 @@ export function makeContext(opts: { nowMs: number; env?: Record<string, string>;
       now = v;
     },
     cleanup() {
-      if (db.open) db.close();
+      if (!db.closed) db.close();
       removeDir(dir);
     },
   };
@@ -166,3 +179,5 @@ export function dbRow(partial: Partial<NormalizedRow> & { provider: Provider; so
   if (!row.id) row.id = sha256Json([1, row.provider, row.source, row.scopeKey, row.stream, row.bucketStartUtc, row.bucketWidthSec, row.model, row.metric]);
   return row;
 }
+
+export type TestContext = Awaited<ReturnType<typeof makeContext>>;

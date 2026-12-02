@@ -2,15 +2,15 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { claudeParser } from '@/server/adapters/local/claude';
 import { asAsync } from '@/server/adapters/local/jsonl';
-import { makeContext, ms, utc } from '../../fixtures/factory';
+import { makeContext, type TestContext, ms, utc } from '../../fixtures/factory';
 import { appendLog, claudeLine, claudeUserLine, lines, localRows, syncOnce, writeLog } from '../../fixtures/local-logs';
 
 const NOW = ms('2026-11-30T03:00:00Z');
-let ctx: ReturnType<typeof makeContext>;
+let ctx: TestContext;
 let root: string;
 
-beforeEach(() => {
-  ctx = makeContext({ nowMs: NOW });
+beforeEach(async () => {
+  ctx = await makeContext({ nowMs: NOW });
   root = path.join(ctx.homeDir, '.claude');
 });
 afterEach(() => ctx.cleanup());
@@ -44,7 +44,7 @@ describe('Claude Code transcript', () => {
     );
     const first = await syncOnce(ctx, 'claude');
     expect(first).toMatchObject({ state: 'ready', writtenRows: 1 });
-    const rows = localRows(ctx, 'claude');
+    const rows = (await localRows(ctx, 'claude'));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       input_uncached: 10,
@@ -59,7 +59,7 @@ describe('Claude Code transcript', () => {
     });
     const second = await syncOnce(ctx, 'claude');
     expect(second.writtenRows).toBe(0);
-    expect(localRows(ctx, 'claude')).toEqual(rows);
+    expect((await localRows(ctx, 'claude'))).toEqual(rows);
   });
 
   it('out-of-order: 완료 레코드가 먼저 와도 완료 후보 선택, 미완료만 있는 메시지도 1건', async () => {
@@ -83,11 +83,11 @@ describe('Claude Code transcript', () => {
       lines(claudeLine({ sessionId: S, messageId: 'mx', ts: '2026-11-29T14:59:58Z', input: 5, output: 1, stop: null, cacheRead: 0, cacheWrite: 0 })),
     );
     await syncOnce(ctx, 'claude');
-    expect(localRows(ctx, 'claude')[0]?.date_kst).toBe('2026-11-29');
+    expect((await localRows(ctx, 'claude'))[0]?.date_kst).toBe('2026-11-29');
     appendLog(file, lines(claudeLine({ sessionId: S, messageId: 'mx', ts: '2026-11-29T15:00:05Z', input: 5, output: 30, stop: 'end_turn', cacheRead: 0, cacheWrite: 0 })));
     const r = await syncOnce(ctx, 'claude');
     expect(r.writtenRows).toBe(1);
-    const rows = localRows(ctx, 'claude');
+    const rows = (await localRows(ctx, 'claude'));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ date_kst: '2026-11-29', output_unclassified: 30, bucket_start_utc: utc('2026-11-29T14:59:58Z') });
   });
@@ -117,7 +117,7 @@ describe('Claude Code transcript', () => {
     const r = await syncOnce(ctx, 'claude');
     expect(r.state).toBe('partial');
     expect(r.error?.code).toBe('DUPLICATE_EVENT_CONFLICT');
-    const rows = localRows(ctx, 'claude');
+    const rows = (await localRows(ctx, 'claude'));
     expect(rows).toHaveLength(1);
     expect(rows[0]?.tokens_total).toBe(18);
     expect(JSON.parse(rows[0]?.event_version ?? '{}')).toMatchObject({ partial: true });

@@ -80,15 +80,15 @@ export function costFor(data: UsageData, provider: Provider | null, source: Sour
   return costValue(data.rows, streamsFor(data, provider, source), window, data.nowMs, data.demo);
 }
 
-export function getDashboard(ctx: AppContext, query: UsageQuery): DashboardDto {
+export async function getDashboard(ctx: AppContext, query: UsageQuery): Promise<DashboardDto> {
   const nowMs = ctx.nowMs(); // 요청당 한 번 고정
-  return ctx.db.transaction((): DashboardDto => {
+  return (async (): Promise<DashboardDto> => {
     const window = periodRange(query.period, nowMs);
     const qPeriod = quotaPeriodFor(query.period);
     const quotaWindow = periodRange(qPeriod, nowMs);
     const today = periodRange('today', nowMs);
     const week = periodRange('week', nowMs);
-    const data = loadUsageData(ctx, nowMs, [window, quotaWindow, today, week]);
+    const data = await loadUsageData(ctx, nowMs, [window, quotaWindow, today, week]);
     // Demo 에서는 하위 소스 필터를 all 로 정규화
     const source: SourceFilter = data.demo ? 'all' : query.source;
 

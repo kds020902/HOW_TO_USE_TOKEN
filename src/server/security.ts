@@ -35,6 +35,20 @@ export function assertLoopbackHost(req: Request): { host: string; protocol: stri
   return { host: parsed.host, protocol };
 }
 
+/** Cloud: Host 헤더가 APP_ORIGIN 의 host(포트 포함) 와 정확히 일치. forwarded hostname 으로 우회하지 않는다 */
+export function assertCloudHost(req: Request, appOrigin: string): void {
+  const expected = new URL(appOrigin);
+  const raw = req.headers.get('host');
+  const parsed = raw ? normalizeHost(raw, 'https:') : null;
+  if (!parsed || parsed.host !== expected.host.toLowerCase()) throw new AppError('ORIGIN_FORBIDDEN');
+}
+
+/** Cloud 브라우저 변경 요청: Origin === APP_ORIGIN (누락·다른 origin 403) */
+export function assertCloudOrigin(req: Request, appOrigin: string): void {
+  const origin = req.headers.get('origin');
+  if (!origin || origin !== appOrigin) throw new AppError('ORIGIN_FORBIDDEN');
+}
+
 /** unsafe method: loopback Host + Origin 이 요청의 scheme+host+port 와 정확히 일치 (Origin 누락도 거절) */
 export function assertSameOriginMutation(req: Request): void {
   const { host, protocol } = assertLoopbackHost(req);

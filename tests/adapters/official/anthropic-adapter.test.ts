@@ -107,7 +107,7 @@ describe('Anthropic Analytics cost', () => {
 
 describe('Beta/version 거절', () => {
   it('API_VERSION_UNSUPPORTED 로 분류하고 기존 cache(행·coverage)를 보존', async () => {
-    const ctx = makeContext({ nowMs: ms('2026-11-27T05:30:00Z'), env: { ANTHROPIC_ADMIN_KEY: KEY, ANTHROPIC_ACCOUNT_ALIAS: 'org-1' } });
+    const ctx = await makeContext({ nowMs: ms('2026-11-27T05:30:00Z'), env: { ANTHROPIC_ADMIN_KEY: KEY, ANTHROPIC_ACCOUNT_ALIAS: 'org-1' } });
     try {
       ctx.sleep = async () => undefined;
       const item = (start: number) => antUsageItem(start, { model: 'claude-x', uncached: 100, cacheRead: 0, output: 50 });
@@ -117,8 +117,8 @@ describe('Beta/version 거절', () => {
       }).fetch;
       const ok = await runSync(ctx, { provider: 'claude', source: 'official_api' });
       expect(ok.results.find((r) => r.stream === 'anthropic_usage')?.state).toBe('ready');
-      const before = ctx.db.prepare("SELECT id, tokens_total FROM usage_buckets WHERE stream = 'anthropic_usage'").all();
-      const cpBefore = ctx.db.prepare("SELECT coverage_start_utc, coverage_end_utc, last_success_utc FROM sync_checkpoints WHERE stream = 'anthropic_usage' AND status <> 'error'").get();
+      const before = (await ctx.db.all("SELECT id, tokens_total FROM usage_buckets WHERE stream = 'anthropic_usage'"));
+      const cpBefore = (await ctx.db.get("SELECT coverage_start_utc, coverage_end_utc, last_success_utc FROM sync_checkpoints WHERE stream = 'anthropic_usage' AND status <> 'error'"));
 
       ctx.fetch = mockFetch(() =>
         json({ type: 'error', error: { type: 'invalid_request_error', message: 'Unsupported anthropic-beta header value: RAW-UPSTREAM-TEXT' } }, 400),
@@ -127,8 +127,8 @@ describe('Beta/version 거절', () => {
       const r = bad.results.find((x) => x.stream === 'anthropic_usage');
       expect(r).toMatchObject({ state: 'stale', error: { code: 'API_VERSION_UNSUPPORTED', retryable: false } });
       expect(JSON.stringify(bad)).not.toContain('RAW-UPSTREAM-TEXT');
-      expect(ctx.db.prepare("SELECT id, tokens_total FROM usage_buckets WHERE stream = 'anthropic_usage'").all()).toEqual(before);
-      expect(ctx.db.prepare("SELECT coverage_start_utc, coverage_end_utc, last_success_utc FROM sync_checkpoints WHERE stream = 'anthropic_usage' AND status = 'error'").get()).toEqual(cpBefore);
+      expect((await ctx.db.all("SELECT id, tokens_total FROM usage_buckets WHERE stream = 'anthropic_usage'"))).toEqual(before);
+      expect((await ctx.db.get("SELECT coverage_start_utc, coverage_end_utc, last_success_utc FROM sync_checkpoints WHERE stream = 'anthropic_usage' AND status = 'error'"))).toEqual(cpBefore);
 
       // 일반 400 은 UPSTREAM_BAD_REQUEST
       ctx.fetch = mockFetch(() => json({ type: 'error', error: { type: 'invalid_request_error', message: 'limit too large' } }, 400)).fetch;

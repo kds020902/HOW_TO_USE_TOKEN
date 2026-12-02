@@ -29,7 +29,7 @@ export type OfficialStream =
   | 'google_developer_requests'
   | 'google_developer_input';
 
-export type LocalStream = 'claude_transcript' | 'codex_rollout' | 'gemini_chat';
+export type LocalStream = 'claude_transcript' | 'codex_rollout' | 'gemini_chat' | 'antigravity_transcript';
 
 /** usage_buckets 의 camelCase 표현 (생성열 dateKst 는 쓰기에서 제외) */
 export type NormalizedRow = {
@@ -102,6 +102,11 @@ export type ErrorCode =
   | 'DB_BUSY'
   | 'DATA_RANGE_EXCEEDED'
   | 'INTERNAL'
+  | 'UNAUTHORIZED'
+  | 'LOGIN_RATE_LIMITED'
+  | 'MODE_UNSUPPORTED'
+  | 'SERVICE_UNAVAILABLE'
+  | 'UPSTREAM_DATA_NOT_READY'
   | 'NOT_CONFIGURED'
   | 'INVALID_CREDENTIALS'
   | 'PERMISSION_DENIED'
@@ -244,9 +249,16 @@ export type QuotaPatch = {
 
 export type QuotaSetting = Omit<QuotaPatch, 'limit'> & { limit: number | string; updatedAtUtc: number };
 
+export type AgentStatus = { lastPushAtUtc: number | null; lastCommittedScanUtc: number | null; health: 'ok' | 'delayed' | 'offline' };
+
 export type SettingsDto = {
+  /** V2: 실행 모드 */
+  deploymentMode: 'local' | 'cloud';
+  /** V2: PC 푸시 에이전트 상태 (Phase 5 전까지 null) */
+  agent: AgentStatus | null;
   demoEnabled: boolean;
-  localRoots: Record<Provider, { configured: string | null; effective: string; detected: boolean }>;
+  /** Local 만 로컬 경로를 보여 준다. Cloud 는 null (로컬 위치 비노출) */
+  localRoots: Record<Provider, { configured: string | null; effective: string; detected: boolean }> | null;
   officialConfigured: Record<Provider, boolean>;
   sourceStatuses: SourceStatus[];
   probeStatuses: SourceStatus[];
